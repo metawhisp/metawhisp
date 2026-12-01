@@ -2,6 +2,226 @@
 
 ## Active specification
 
+## ITER-090 — the full computer agent (2026-11-28)
+
+`ITER-090-computer-agent.md`; design and reviews in `metawhisp-research/briefs/COMPUTER-AGENT-2026-11-28/`
+(PLAN v3.2: Kimi READY, Codex 3 rounds with the last two P1s fixed; one point is the owner's decision). Owner,
+2026-11-28: «я хочу полноценного агента», «распланируй все шаги, сделай ревью … создай план по итерациям по карпатию
+и тогда стартуем разработку». Branch `agent/computer` (lane `lane-computer`) = 1.4.8 (feat/ui-look 5327a6a) +
+agent/everywhere 0351f79 (merge ae55aba, no conflict). MetaWhisp tasks: TASK-3, iterations TASK-3.1…3.7.
+The shipped 1.4.9 code (`release/1.4.9` at `cce2d86`) was merged into the lane. The only conflict was here; both
+parents' progress sections were retained. The build with tests and 389 selected non-interactive tests passed.
+Kimi found no integration bugs in the three overlapping chat source and test diffs.
+- [x] I0 base + measure — app survey and Arc/YouTube key probe completed in the owner-approved idle run;
+  `SUPPORT.md` records the raw keyboard observations. ANSI virtual key + Unicode preserves both DOM fields in RU/EN.
+- [ ] I1 the agent acts on the screen (commits off)
+  - [x] Format native observations with the current app, numbered windows and menu titles. The handed-off
+    test kept its assertions, and browser tabs retain their own type. Red, green, mutation caught; 390
+    selected non-interactive tests green. Kimi reviewed the corrected diff and found no actionable issues.
+  - [x] Feed the window-server roster and app menu titles into the window observation. Verify windows without
+    an AX listing, exclude protected apps, and mark the front window only on a unique focused match. 394 selected
+    tests passed; the ambiguity mutation failed. Kimi's review led to bounded menu reads, focused-AX verification,
+    foreground revalidation, and preserving the observed floating panel. Product acceptance is still open.
+  - [x] Retry after an empty window read, at most three attempts. A menu-only look is usable immediately; a user
+    switch ends the retry. Three red-to-green tests, guard mutation caught, 397 selected tests passed, Kimi clear.
+  - [x] Give the computer its own action schema and instructions. Preserve browser prompt/schema bytes, append by
+    default, refuse replacing non-empty or unreadable fields, and reject computer-only keys in other places.
+    The append mutation was caught, Kimi findings were addressed, and 402 selected tests passed.
+  - [x] Bind each native observation to the app launch, window reference, and a fresh generation. An index from
+    an earlier look cannot use the current handles, even in the same window; the generation mutation was caught.
+    403 selected tests passed and Kimi found no actionable issue in this slice.
+  - [x] Revalidate the live AX control before effects. Refuse protected/unreadable fields and verify the final
+    paste focus and range. Legacy authorized Return is bound to the verified text and actual element. The two
+    Kimi P1 findings were fixed and re-reviewed; 408 selected tests passed and the guard mutations were caught.
+  - [x] Build balanced native key pairs. Keep physical code and Unicode together for measured character shortcuts;
+    special keys use physical codes. No tests posted events. The key-code mutation failed, Kimi was clear, and
+    411 selected tests passed.
+  - [x] Start computer errands through the service and runner without opening a browser or queueing. Without
+    Accessibility, give the Settings path. Refuse sending even when explicitly requested. 414 selected tests
+    passed, the commit-authority mutation was caught, and Kimi found no issue.
+  - [x] Launch or activate an unambiguous app from the computer errand, confirm the launched process and exact
+    focus before adoption, and discard old handles. Refuse to follow input during opening; report unresolved
+    windows without attributing the switch to the user. Kimi findings addressed, 416 selected tests passed.
+  - [x] Dispatch confirmed navigation keys and scoped player shortcuts. Refuse protected input, unknown shortcuts,
+    and commit keys. No suspension between the final focus check and event posting. User input stops the errand.
+    419 selected tests passed and the protection mutation failed; Kimi's original findings were addressed.
+  - [x] Focus only a window from the current desktop observation, with launch, window number and bounds confirmed.
+    Changed, closed and ambiguous entries are refused. The old observation expires after adoption, and detected
+    user input stops the errand. The selected document is bound before adoption after Kimi's review. 422 selected
+    tests passed, including missing and changed documents; the ambiguous-bounds mutation failed.
+  - [x] Follow a new ordinary window immediately confirmed after the errand's own same-process AX press. Stop
+    on an unconfirmed destination, user input or another app, and refresh before acting on its controls. Untitled
+    native windows require a complete AX check. A fresh observation with web content is then refused. The Kimi
+    findings were addressed and re-reviewed, 423 selected tests passed, and the stale-batch mutation failed.
+  - [x] Follow a same-process attached sheet or app dialog after an owned press and return to its verified parent
+    after dismissal. System dialogs, protected controls, failed AX reads and incoherent focus are refused.
+    The parent-only mutation failed, 424 selected tests passed, and Kimi found no unresolved P1 after fixes.
+  - [x] Resolve menu paths by exact, unique, enabled app items after their ancestors open and refresh. Filter
+    the system menu, apply the commit rail, and cancel owned menus after failure. The ambiguity mutation failed
+    and 427 selected tests passed. Kimi re-reviewed the menu refresh and cleanup fixes.
+  - [x] Support a verified app with a menu bar and no AX window after the normal launch wait. Menus remain
+    available; control, raw keyboard and scroll acts are refused. A newly exposed window stops the errand.
+    Kimi's initial protection findings were fixed. The owner authorized direct code review, which added
+    focused-element window evidence and rechecked ownership and deadline after reading focus. Both review
+    regressions caught their mutations, and 430 selected tests passed.
+  - [x] Resolve Command shortcuts to one observed app menu item. Check the binding again after opening
+    the menu, apply the usual commit rail, and refuse unknown, duplicate and protected chords.
+    Direct review completed, the blocked-chord mutation failed, and 433 selected tests passed.
+  - [x] Route typed and voice MetaChat actions to one computer errand with the original words and captured
+    destination. Repeated calls and browser or form-fill fallback cannot start another action after that route.
+    A scripted screen question creates no errand. Accessibility denial shows the Settings path directly in chat.
+    An unverified starting document stops before observation or effects. Direct review and 442 selected tests passed.
+    Mutations of the route, permission response and starting-document guard were caught.
+  - [x] Full regression. The first authorized run on 2026-11-29 built the app and discovered 5,468 tests. One legacy
+    MetaChat test failed on two assertions expecting the previous capability text, and 20 tests skipped.
+    The suite inventory passed. The layout corpus was not configured. The test now checks the new computer
+    block and the exact existing form-fill line. The revised test and 445 other selected tests passed.
+    The second authorized run passed with 5,448 tests run, zero failures and 20 skips; the corpus stayed unconfigured.
+  - [ ] Verify YouTube pause, play and next in Arc with the Russian input layout, opening Notes and writing
+    a test note, and leaving sends to the user in the signed installed app. In the approved run on 2026-11-29,
+    the signed build installed and launched with Accessibility. The two typed MetaChat commands (play and create
+    a Notes note) started computer errands, but macOS still reported ChatGPT in front and both stopped before
+    effects. The test Arc window was closed and the original 1.4.9 (52) signature was verified after rollback.
+    The next approved attempt confirmed Arc in the foreground. The automation could not open the MetaChat
+    window with the normal shortcut, so it sent no commands. Closed the fixture and restored the same
+    1.4.9 (52) signature. Client acceptance is open. The job checklist mirrors the tracker criteria and adds
+    50 further scenarios with observable outcomes.
+  - [ ] Third signed trial. Opened MetaChat from its status icon and proved Arc was in front with the Russian
+    input source. Pause stopped the player and reported success. Playback started, but MetaChat reported a
+    failure after trying a shortcut the user had not requested. Next changed the video ID but kept running
+    until Stop. The Notes command did not open Notes or write the test note. A screen question stayed in chat
+    but missed the visible marker. The send/delete fixture counters stayed zero and the draft was preserved
+    through Stop. Closed the test windows, stopped the fixture service and restored 1.4.9 (52).
+  - [x] Preserve the user's exact computer goal through MetaChat. The live Play request was rewritten upstream
+    into an explicit Space-key requirement. Keep the original request as the computer goal, including an
+    explicit shortcut when one was requested. Red-to-green coverage uses both typed and voice requests.
+    Restoring the old substitution failed the regression. All 446 selected tests passed after restoration.
+    This source correction awaits signed-app verification.
+  - [x] Ask macOS to open and activate the exact requested app, reusing its existing process. Confirm the
+    destination launch and focused window before acting. The activation regression caught the disabled-setting
+    mutation, and 449 selected non-interactive tests passed. The signed Notes scenario remains open.
+  - [x] Answer current-screen questions from typed MetaChat with one read of the captured window. Refuse
+    missing, ambiguous or changed windows and respect the user's capture policy. Current-window text cannot
+    start errands or propose changes. Tests caught the weakened window selector. All 478 selected
+    non-interactive tests passed. The signed current-screen answer remains open.
+  - [x] Give completion checking the starting document and a fresh, verified look at safe window controls.
+    If the check still rejects a claimed success, report its reason. The missing fresh look was caught by
+    mutation, and all 480 selected non-interactive tests passed. Live completion is still open.
+- [ ] I2 commits by the user's words
+- [ ] I3 both worlds in one errand
+- [ ] I4 stuck and done
+- [ ] I5 shared accessibility access (+ TASK-4)
+  - [x] Share the Manual Accessibility request with the layout focus reader. An app missing its
+    focused element gets a bounded background request. The next live read still checks focus and
+    privacy before admitting keystrokes. Tests caught the missing request; 598 selected tests passed.
+    Claude Desktop acceptance, the control-app comparison, and the Enhanced lease work remain open.
+- [ ] I6 acceptance, gate, release
+- [ ] TASK-3.8 resume a visible video on any monitor
+  - [x] Attribute desktop windows to active monitors and include the monitor in the computer observation.
+    Off-screen windows and equal-area ties receive no monitor. The secondary-window mutation failed, and
+    600 selected tests passed.
+  - [ ] Measure the native accessible player state in Chrome, Safari and Firefox against regular HTML5 video.
+  - [x] Run the local fixture in three isolated engines. Chrome 158.0.8127.37, Playwright WebKit 26.4, and
+    Playwright Firefox 148.0.2 passed 7/7 each: no player, native/custom playback, distinct timers, ad, stall, error.
+    This checks real HTMLVideoElement evidence. Native Safari and signed MetaChat remain part of live acceptance.
+  - [ ] Resolve and revalidate the intended visible player, start it, and confirm the actual state change.
+    - [x] Inspect visible candidates without changing focus, keeping enabled control labels in the viewport and
+      excluding labels covered by other windows. Bind the selected AX window and web area before touching controls.
+      Test hidden windows, changes to a tab with the same URL, two candidate players, and a click with no playback.
+      The same-URL test catches removal of the web-area identity checks. 606 selected non-interactive tests passed.
+    - [x] Use the same desktop inventory when the active app has only menus. Verify no native window appeared
+      before switching to a visible destination. The empty-desktop, secondary-monitor HTML5 test is red-to-green
+      in the native errand fixture. Positive Finder desktop identification remains part of live acceptance.
+    - [x] Bind the requested Play action to a nearby timeline in the same accessibility group. Require two time
+      advances from the same timeline and range. An ordinary click and a permissive judgment can no longer claim
+      playback when the independent judge classifies the owner request as resuming a video. Verified with a
+      stalled timeline, a replaced timeline, another player's Pause, and controls in two separate player groups.
+    - [x] Accept the browser's named press action when no standard Play button is exposed, and use a visible
+      elapsed timer when a numeric seek slider is unavailable. Both stay bound to the same group. Protect the
+      read-only timer from generic clicks and refuse a repeat press on the same player. 613 selected tests passed.
+    - [x] Recheck the selected timeline at completion and veto a positive video-resume verdict when the selected
+      player shows an ad, buffering, an error, or unidentified content. Unknown verdict values cannot pass. The
+      regression reproduced a false success in all four visible/unknown states with an advancing timer before the
+      fix, then passed with late timeline replacement and invalid status coverage. 614 selected tests passed.
+    - [x] Apply Peekaboo's exact-window point guard to native coordinate presses. Carry the current window-server
+      record from the look to dispatch, and recheck its owner, position, visibility, AX focus and hit target.
+    - [x] Recover a visibly labelled Play button with no Accessibility name, using local OCR with current
+      Screen Context and Visual consent. Rebind the label and clock to the selected browser's exact window,
+      web area, button and timer before pressing. Require the visual Pause state and a moving clock from the
+      same player. Verified with an offscreen synthetic raster and red-to-green app tests for stale evidence,
+      a control that stays paused, and localized text that changes width.
+    - [x] Reject explicitly labelled volume and speed sliders as playback evidence and re-read their owned AX
+      labels when sampling. Keep generic slider observations. A neighbouring Volume label does not disqualify
+      an unnamed seek slider. The failed selection is refused before Play and can be retried with the seek
+      slider. Passed in the red-to-green route test and the 622 selected tests.
+    - [x] Stop a Play control inside a named player region from borrowing an elapsed clock outside that region.
+      Plain wrappers inside a shared region still work. Pin the WebArea, document address and region alongside
+      the selected clock so moving the same AX clock after Play leaves the result unconfirmed.
+    - [x] Preserve the name of each observed accessibility region for identical Play buttons and timers in one tab.
+      Require the exact region before pressing, and check its name again on the same timeline before confirming.
+      Tested duplicate labels, unnamed nested regions, and a region renamed after Play. Browser accessibility
+      snapshots agree in isolated Chrome, WebKit, and Firefox. 125 selected tests passed.
+    - [x] Resolve a short reply to the most recent playback question using the choices observed during the errand.
+      Consume that reply once, preserve the original owner request, and recheck the exact window, WebArea, and
+      named region before Play. Reject another target, a same-URL replacement tab, ambiguous or expired answers,
+      and a completion without advancing time. 214 selected tests passed.
+    - [x] Keep text next to a browser button out of its accessible name. A neighboring time or Play label
+      no longer hides an unnamed button from visual verification or mislabels it as Play. Real labels
+      and field naming remain available. The mutation was caught, 73 selected tests passed, and Kimi
+      found no actionable issue. Installed-app playback is still open.
+    - [x] Recover focus once when an app takes it without input. The real Chrome voice run stopped when
+      WindowServer made iPhone Simulator active. Check the same window and document around activation.
+      The regression covers genuine input, an input race, changed pages, and a repeat takeover. 74 focused tests passed.
+      The signed 8aab5a3 build passed the Mac voice scenario with a blank first display and a paused non-YouTube
+      HTML5 clip in Chrome on the second. MetaWhisp reported success, and the fixture independently logged two
+      advances of the same clip. All 200 focused tests passed and Kimi approved the change. The pre-test 1.4.9
+      signature and idle state were verified after rollback. The wider browser matrix is tracked in TASK-3.8.
+    - [x] TASK-3.10 (2026-11-30): no word lists in app code; language is read by a model, checks are structural.
+      A reply to a playback question reaches MetaChat's model with the observed choices for that one send; the
+      model names one by its number, and the code takes only an offered number from a reply that came while the
+      question was fresh. Which slider is the player's time is the brain's choice: a slider that does not move
+      after Play proves nothing, and the player's one elapsed clock is bound to the chosen slider by reading the
+      same time. A Play control shown only on screen is named by the brain from the listed visible labels, in any
+      language; success needs the same button's text to change and its clock to advance at the same length. A
+      source guard fails when an app file gains Cyrillic lines over its 1.4.9 count. Five mutations were caught;
+      two duplicate checks whose mutations no test could catch were removed as unreachable.
+      1573 selected tests ran with 8 failures, all prompt pins in ChatErrandOfferTests and UltraFeaturesTests;
+      the same 8 fail with the earlier prompt line, and 2 of them pin the rules without a run, which this change
+      does not touch. Live playback on the installed app is not re-checked.
+    - [ ] Cover players that expose neither an action nor an elapsed position. The text-only agent API rejects
+      images and the current vision API returns descriptive facts. A visual action route needs a separate scope
+      decision and the existing Visual consent. A same-player ad whose timing UI remains indistinguishable from
+      the requested video is not established by the current checks.
+    - [ ] Verify the signed candidate through MetaChat with an independently advancing playback clock on the second
+      monitor. Actual control availability and web-area identity stability across browsers remain open.
+
+### Release 1.5.0 (TASK-27, plan `metawhisp-research/briefs/RELEASE-1.5.0-2026-11-30/PLAN.md`)
+
+Owner, 2026-11-30: the Mac side of task sync does not ship in 1.5.0 (it waits for the iPhone app). Branch
+`release/1.5.0` in `lane-rel150`, cut at 494fd6d; logs and review outputs in `MetaWhisp-lanes/backup/rel150/`.
+- [x] R0 freeze and build (`swift build --build-tests` green).
+- [x] R1 prompt pins. 2 of the 8 failing assertions were a defect: 3789a3b left an extra blank line in the rules of
+  users without the agent (fixed at the source, 8690861). 6 moved on purpose (dad4382, 3789a3b, 417666e, d10c6bf):
+  pins updated with notes; runErrand's scope/choice pinned word for word and stripped before the unchanged tools hash
+  (7f27da9). Wide non-screen run: 1844 tests, 0 failures. TASK-3.10's last criterion is proven; the task is held by
+  the earlier session.
+- [x] R3 review (3 of 3). Confirmed P1s, each red first with its mutation caught: Close/Quit/Cut reachable by a menu
+  path or the window's close button (61eba79); a model-named choice of Int.min crashed (a6b4463); with the agent off
+  every send captured the window through the computer path, which can switch Chrome's assistive mode and wait 3 s
+  (dd8fa1c). Not P1 under the owner's rules: visible text read by OCR, a label-worded OTP field, the current-screen
+  read without Pro (decision 8.5). Backlog (P2): input during the model call is not seen before the press or paste;
+  a failed `done` text is shown after "Not finished". The fix-diff re-review found no P1.
+- [x] R4 full gate on the owner's word: 5530 tests, 0 failures, 20 skips, floor kept. The 32 new tests are not
+  yet in the inventory (`--update` reruns the full suite, so it waits for its own word).
+- [x] Publish audit (R6 prep) against the public branch, each pattern proven on a control: secrets, names and
+  `/Users` paths clean; 63 new Cyrillic test lines turned English (99dab3b); one local folder path removed from the
+  spec (f6917ad); re-run clean.
+- [ ] R5 signed build and live matrix. The signed candidate (f6917ad) is installed with Developer ID; nothing ran
+  yet. Paused 2026-12-01 00:10: browsers are read-only for the screen tools, Claude cannot be granted, and the
+  owner's answer brings Claude to the front, so the browser scene needs the owner present for full control. Firefox
+  is not installed. The app installed before was a leftover trial build, not the notarized 1.4.9.
+- [ ] R6 release.
+
 ## ITER-089 — the task tracker agents use (2026-11-26)
 
 `specs/modules/tracker/FEAT-0006.md`. Owner's decisions T1–T11 (planning session) and D1–D8 (this iteration's

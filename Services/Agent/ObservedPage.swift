@@ -291,6 +291,10 @@ struct ObservedPage: Decodable, Equatable {
     /// The document's own id, the same for its life (2026-10-21): what tells two looks at one document from a look at
     /// another one loaded from the same address. For the app's own checks, never shown; nil in a report made by hand.
     var documentID: String? = nil
+    /// Native window and menu metadata. Never read from a web report.
+    var windows: [BrainWindow] = []
+    var menus: [String] = []
+    var windowObservation: WindowObservation? = nil
 
     private enum CodingKeys: String, CodingKey {
         case url, title, truncated, flags, elements, text, scrollY, address, textCut, loadedFrom, frameOwners, amountShown,

@@ -186,45 +186,106 @@ struct LayoutInputContextIdentity: Equatable {
     let focusedElementHash: CFHashCode
 }
 
+/// A missing focused element can mean the app has not yet exposed its tree. Request that tree off
+/// the event-monitor path, then wait for a fresh focus read before admitting keystrokes.
+@MainActor
+final class LayoutFocusAccess {
+    struct Application: Equatable, Sendable {
+        let pid: pid_t
+        let launched: Date?
+        let bundleID: String?
+    }
+
+    private let requestPreparation: (Application) -> Void
+    private var currentApplication: Application?
+    private var requested = false
+
+    init(requestPreparation: @escaping (Application) -> Void) {
+        self.requestPreparation = requestPreparation
+    }
+
+    func read<Element>(in application: Application, ownBundleID: String?, secureInput: Bool,
+                       safetyPolicy: LayoutSafetyPolicy = .default,
+                       readFocused: () -> Element?) -> Element? {
+        if currentApplication != application {
+            currentApplication = application
+            requested = false
+        }
+        guard Self.permits(application, ownBundleID: ownBundleID, secureInput: secureInput,
+                           safetyPolicy: safetyPolicy) else { return nil }
+        if let focused = readFocused() { return focused }
+        guard !requested, application.launched != nil else { return nil }
+        requested = true
+        requestPreparation(application)
+        return nil
+    }
+
+    static func permits(_ application: Application, ownBundleID: String?, secureInput: Bool,
+                        safetyPolicy: LayoutSafetyPolicy) -> Bool {
+        !secureInput && application.pid != ProcessInfo.processInfo.processIdentifier
+            && application.bundleID != ownBundleID
+            && safetyPolicy.permits(bundleIdentifier: application.bundleID, isSecureField: false)
+    }
+
+    nonisolated static func isStillEligible(_ application: Application) -> Bool {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return false }
+        return front.processIdentifier == application.pid && front.launchDate == application.launched
+            && front.bundleIdentifier == application.bundleID && !IsSecureEventInputEnabled() && AXIsProcessTrusted()
+    }
+
+    nonisolated static func requestManualAccess(in application: Application) {
+        guard isStillEligible(application) else { return }
+        let app = AXUIElementCreateApplication(application.pid)
+        guard AXUIElementSetMessagingTimeout(app, 0.25) == .success, isStillEligible(application) else { return }
+        AccessibilityAccess.requestManual(on: app)
+    }
+}
+
 @MainActor
 enum LayoutCaptureSafetyGate {
+    private static let access = LayoutFocusAccess { application in
+        Task.detached(priority: .userInitiated) { LayoutFocusAccess.requestManualAccess(in: application) }
+    }
+
+    /// Workspace notifications only schedule work. An already focused app does not use up its request.
+    static func prepareCurrentApplication() {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return }
+        let application = Self.application(in: front)
+        guard LayoutFocusAccess.permits(application, ownBundleID: Bundle.main.bundleIdentifier,
+                                        secureInput: IsSecureEventInputEnabled(), safetyPolicy: .default) else { return }
+        Task.detached(priority: .userInitiated) {
+            guard LayoutFocusAccess.isStillEligible(application) else { return }
+            var pid: pid_t = 0
+            if let focused = AccessibilityAccess.focusedElement(),
+               AXUIElementGetPid(focused, &pid) == .success, pid == application.pid { return }
+            await requestIfStillFrontmost(application)
+        }
+    }
+
+    private static func requestIfStillFrontmost(_ application: LayoutFocusAccess.Application) {
+        guard LayoutFocusAccess.isStillEligible(application) else { return }
+        let _: AXUIElement? = access.read(in: application, ownBundleID: Bundle.main.bundleIdentifier,
+                                          secureInput: IsSecureEventInputEnabled()) { nil }
+    }
+
     static func currentContextIdentity(
         safetyPolicy: LayoutSafetyPolicy = .default
     ) -> LayoutInputContextIdentity? {
-        guard let frontmostApplication = NSWorkspace.shared.frontmostApplication,
-              let focusedElement: AXUIElement = attributeValue(
-                  kAXFocusedUIElementAttribute,
-                  from: AXUIElementCreateSystemWide()
-              ) else {
-            return nil
-        }
-
-        guard LayoutFocusedElementSafety.permits(
-            focusedElement,
-            in: frontmostApplication,
-            safetyPolicy: safetyPolicy
-        ) else {
-            return nil
-        }
-        return LayoutInputContextIdentity(
-            processIdentifier: frontmostApplication.processIdentifier,
-            focusedElementHash: CFHash(focusedElement)
-        )
+        guard let front = NSWorkspace.shared.frontmostApplication,
+              let focused = readFocus(in: front, safetyPolicy: safetyPolicy, readFocused: AccessibilityAccess.focusedElement),
+              NSWorkspace.shared.frontmostApplication == front,
+              LayoutFocusedElementSafety.permits(focused, in: front, safetyPolicy: safetyPolicy) else { return nil }
+        return LayoutInputContextIdentity(processIdentifier: front.processIdentifier, focusedElementHash: CFHash(focused))
     }
 
-    private static func attributeValue<T>(
-        _ attribute: String,
-        from element: AXUIElement
-    ) -> T? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
-            element,
-            attribute as CFString,
-            &value
-        ) == .success else {
-            return nil
-        }
-        return value as? T
+    private static func readFocus(in front: NSRunningApplication, safetyPolicy: LayoutSafetyPolicy,
+                                  readFocused: () -> AXUIElement?) -> AXUIElement? {
+        access.read(in: application(in: front), ownBundleID: Bundle.main.bundleIdentifier,
+                    secureInput: IsSecureEventInputEnabled(), safetyPolicy: safetyPolicy, readFocused: readFocused)
+    }
+
+    private static func application(in front: NSRunningApplication) -> LayoutFocusAccess.Application {
+        .init(pid: front.processIdentifier, launched: front.launchDate, bundleID: front.bundleIdentifier)
     }
 }
 
@@ -247,6 +308,7 @@ final class LayoutSwitchController {
     private let isKnownWord: (String, KeyboardLayout) -> Bool
     private let permitsInputCapture: @MainActor () -> Bool
     private let inputContextIdentity: @MainActor () -> LayoutInputContextIdentity?
+    private let prepareInputContext: @MainActor () -> Void
     /// Whether macOS trusts us for Accessibility; injected so the rule is
     /// testable (ITER-075 step 0, US-0.3).
     private let isTrusted: @MainActor () -> Bool
@@ -256,6 +318,7 @@ final class LayoutSwitchController {
     private var localKeyMonitor: Any?
     private var globalFlagsMonitor: Any?
     private var localFlagsMonitor: Any?
+    private var appActivationObserver: NSObjectProtocol?
     /// Held only until the target application commits the separator event.
     /// No text is persisted or logged.
     private var correctionTask: Task<Void, Never>?
@@ -279,9 +342,8 @@ final class LayoutSwitchController {
             SystemLayoutLexicon.shared.contains(word, language: language)
         }
         self.permitsInputCapture = { true }
-        self.inputContextIdentity = {
-            LayoutCaptureSafetyGate.currentContextIdentity()
-        }
+        self.inputContextIdentity = { LayoutCaptureSafetyGate.currentContextIdentity() }
+        self.prepareInputContext = { LayoutCaptureSafetyGate.prepareCurrentApplication() }
         self.isTrusted = { AXIsProcessTrusted() }
     }
 
@@ -305,6 +367,7 @@ final class LayoutSwitchController {
         }
         self.permitsInputCapture = permitsInputCapture
         self.inputContextIdentity = inputContextIdentity
+        self.prepareInputContext = {}
         self.isTrusted = isTrusted
     }
 
@@ -344,10 +407,20 @@ final class LayoutSwitchController {
             stop()
             return .unavailable
         }
+        appActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.prepareInputContext() }
+        }
+        prepareInputContext()
         return .active
     }
 
     func stop() {
+        if let appActivationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(appActivationObserver)
+            self.appActivationObserver = nil
+        }
         correctionTask?.cancel()
         correctionTask = nil
         correctionIsInFlight = false

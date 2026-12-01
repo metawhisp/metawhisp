@@ -23,6 +23,24 @@ final class ActiveAppCaptureFilterTests: XCTestCase {
         XCTAssertTrue(ActiveAppCaptureFilter.windowsToExclude(windows, frontPID: 100).isEmpty)
     }
 
+    func testBoundReadRequiresOneExactOnScreenWindowFromTheApp() {
+        let bounds = CGRect(x: 20, y: 40, width: 800, height: 600)
+        let exact = W(id: 1, ownerPID: 100, bounds: bounds)
+        let near = W(id: 2, ownerPID: 100, bounds: bounds.offsetBy(dx: 5, dy: 5))
+        let otherApp = W(id: 3, ownerPID: 200, bounds: bounds)
+        let hidden = W(id: 4, ownerPID: 100, bounds: bounds, isOnScreen: false)
+        let twin = W(id: 5, ownerPID: 100, bounds: bounds)
+        func select(_ windows: [W]) -> ActiveAppCaptureFilter.FocusSelection {
+            ActiveAppCaptureFilter.selectFocusedWindow(windows, frontPID: 100, focusedBounds: bounds,
+                                                      requireExactBounds: true)
+        }
+        XCTAssertEqual(select([exact, near, otherApp, hidden]), .window(id: 1))
+        XCTAssertEqual(select([near, otherApp, hidden]), .notFound)
+        XCTAssertEqual(select([exact, twin]), .ambiguous)
+        XCTAssertEqual(ActiveAppCaptureFilter.selectFocusedWindow([near], frontPID: 100, focusedBounds: bounds),
+                       .window(id: 2))
+    }
+
     func test_emptyWindowList() {
         XCTAssertTrue(ActiveAppCaptureFilter.windowsToExclude([], frontPID: 1).isEmpty)
     }

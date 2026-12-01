@@ -203,7 +203,7 @@ enum HereEyes {
     static func read(pid: pid_t) -> HereNode? {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, messagingTimeout)
-        _ = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        AccessibilityAccess.requestManual(on: app)
         guard let window = window(focused: element(app, kAXFocusedWindowAttribute),
                                   main: element(app, kAXMainWindowAttribute), windows: elements(app, kAXWindowsAttribute))
         else { return nil }

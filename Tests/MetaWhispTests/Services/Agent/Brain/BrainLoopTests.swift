@@ -45,10 +45,12 @@ final class BrainLoopTests: XCTestCase {
         var readerText = "Price: $5. Total due: $12."
         /// What acting on a control of this name comes to, when not simply done.
         var verdicts: [String: BrainActed] = [:]
+        private(set) var screenActions: [ScreenAct] = []
         var enterVerdict = BrainActed(kind: .done)
         /// The host's step ceiling.
         var maxSteps = 40
         private var steps = 0
+        private(set) var looks = 0
 
         init(_ pages: [ObservedPage]) { self.pages = pages }
 
@@ -59,6 +61,7 @@ final class BrainLoopTests: XCTestCase {
         }
 
         func look() async throws -> (page: ObservedPage, tabs: [BrainTab]) {
+            looks += 1
             let page = pages[current]
             return (page, [BrainTab(id: "ab12", url: page.url, title: page.title, current: true)])
         }
@@ -98,6 +101,11 @@ final class BrainLoopTests: XCTestCase {
         func scroll(down: Bool, pages: Double, on page: ObservedPage) async throws { done.append("scroll \(down)") }
         func evaluate(_ script: String) async throws -> String { done.append("evaluate"); return "1 match(es):\n1. ...x..." }
         func pageText() async throws -> String { done.append("read"); return readerText }
+        func screen(_ act: ScreenAct, on page: ObservedPage) async throws -> BrainActed {
+            screenActions.append(act)
+            return BrainActed(kind: .done)
+        }
+
     }
 
     private func element(_ index: Int, _ role: String, _ name: String, href: String? = nil,
@@ -467,6 +475,123 @@ final class BrainLoopTests: XCTestCase {
 }
 
 /// A scripted answer: the AgentOutput call with these arguments.
+// MARK: - The window the user looks at (ITER-084)
+
+extension BrainLoopTests {
+    /// In the user's window the brain is told the window's instruction and state and offered the window's tool; an
+    /// action a window does not take — an address, a script — is not run: the brain is told so, and goes on.
+    func testInTheUsersWindowOnlyTheWindowsActionsRun() async throws {
+        let brain = ScriptedBrain([.actions(#"[{"navigate": {"url": "https://example.com"}}]"#),
+                                   .actions(#"[{"find_elements": {"selector": "a"}}]"#),
+                                   .actions(#"[{"input": {"index": 1, "text": "Thanks, here it is."}}]"#),
+                                   .actions(#"[{"done": {"text": "Wrote the reply.", "success": true}}]"#)])
+        let reply = ObservedPage(url: "app:com.example.mail", title: "Inbox", truncated: false, flags: .none,
+                                 elements: [ObservedElement(index: 1, key: 1, role: "textbox", name: "Reply", text: "",
+                                                            href: nil, inputType: nil, heading: nil, region: .main,
+                                                            inViewport: true, context: nil, formAction: nil,
+                                                            formMethod: nil, formSubmitLabel: nil, options: nil,
+                                                            checked: nil, value: "")],
+                                 text: "Could you send the deck?")
+        let hands = FakeHands([reply])
+        let outcome = try await BrainLoop(goal: "Write a reply", brain: brain, hands: hands, recall: { _ in [] },
+                                          today: "2026-11-19", log: { _ in }, place: .window(app: "Mail")).run()
+        XCTAssertEqual(outcome.ending, .done)
+        XCTAssertEqual(hands.done, ["type 1 Thanks, here it is."], "no address opened, no script run")
+        XCTAssertTrue(brain.state(2).contains("Not done: not available in this window"))
+        XCTAssertTrue(brain.state(3).contains("Not done: not available in this window"))
+        XCTAssertEqual(brain.offered.first, [BrainPrompt.windowTool])
+        XCTAssertTrue(brain.state(1).contains("<window_state>\nApp: Mail"))
+        XCTAssertEqual(brain.asked.first?.first?["content"]?.string,
+                       BrainPrompt.system(maxActions: 5, place: .window(app: "Mail")))
+    }
+
+    func testTheComputerUsesItsToolAppendsByDefaultAndDispatchesKeysSeparately() async throws {
+        let brain = ScriptedBrain([.actions(#"[{"input":{"index":1,"text":"overwrite","clear":true}},{"input":{"index":1,"text":" more"}}]"#),
+                                   .actions(#"[{"press_key":{"keys":"Shift+N"}},{"click":{"index":1}}]"#),
+                                   .actions(#"[{"done":{"text":"Checked.","success":false}}]"#)])
+        let editor = page("app:com.example.editor", [element(1, "textbox", "Note", value: "Draft")])
+        let hands = FakeHands([editor])
+        _ = try await BrainLoop(goal: "Extend the note", brain: brain, hands: hands, recall: { _ in [] },
+                                log: { _ in }, place: .computer(app: "Editor")).run()
+        XCTAssertEqual(brain.offered.first, [BrainPrompt.computerTool])
+        XCTAssertTrue(brain.state(1).contains("<window_state>\nApp: Editor"))
+        XCTAssertEqual(hands.done, ["type 1 Draft more"])
+        XCTAssertTrue(brain.state(2).contains("replacing existing text is left to the user"))
+        XCTAssertEqual(hands.screenActions, [.pressKey("Shift+N")])
+        XCTAssertTrue(brain.state(3).contains("Remaining actions skipped"))
+    }
+
+    func testTheComputerJudgeSeesTheStartingDocumentAndFreshSafeControls() async throws {
+        let brain = ScriptedBrain([.actions(#"[{"click":{"index":1}}]"#),
+                                   .actions(#"[{"done":{"text":"The next video is playing.","success":true}}]"#)])
+        let first = page("https://player.test/first", [element(1, "button", "Next")], title: "First video")
+        var secret = element(2, "textbox", "Password", value: "private example")
+        secret.touchesSecret = true
+        let second = page("https://player.test/second", [element(1, "button", "Pause"), secret], title: "Second video")
+        let hands = FakeHands([first, second])
+        hands.navigating = [1]
+
+        let outcome = try await BrainLoop(goal: "Play the next video", brain: brain, hands: hands, recall: { _ in [] },
+                                          log: { _ in }, place: .computer(app: "Player")).run()
+        XCTAssertEqual(outcome.ending, .done)
+        XCTAssertEqual(hands.looks, 3, "the completion check reads again after the model claims success")
+        let request = brain.state(3)
+        XCTAssertTrue(request.contains("<starting_window>\nhttps://player.test/first — First video"), request)
+        let final = try XCTUnwrap(request.range(of: "<final_page>")?.upperBound)
+        let end = try XCTUnwrap(request.range(of: "</final_page>")?.lowerBound)
+        XCTAssertTrue(request[final..<end].contains("Final window controls:\n"))
+        XCTAssertTrue(request[final..<end].contains("Pause"))
+        XCTAssertFalse(request[final..<end].contains("Next"))
+        XCTAssertFalse(request.contains("private example"))
+    }
+
+    func testTheComputerReportsTheReasonWhenTheFreshWindowRejectsSuccess() async throws {
+        let claimed = ProLLMClient.Outcome.actions(#"[{"done":{"text":"Paused.","success":true}}]"#)
+        let reason = "The Pause control still shows that the video is playing."
+        let rejected = ProLLMClient.Outcome.answered(.init(text: #"{"verdict":false,"failure_reason":"\#(reason)","video_resume_requested":false}"#,
+            toolCalls: [], finishReason: "stop", inputTokens: 1, outputTokens: 1, costUSD: 0))
+        let brain = ScriptedBrain([claimed, claimed], verdicts: [rejected, rejected])
+        let hands = FakeHands([page("https://player.test/video", [element(1, "button", "Pause")])])
+
+        let outcome = try await BrainLoop(goal: "Pause the video", brain: brain, hands: hands, recall: { _ in [] },
+                                          log: { _ in }, place: .computer(app: "Player")).run()
+        XCTAssertEqual(outcome.ending, .notDone)
+        XCTAssertEqual(outcome.answer, reason)
+        XCTAssertTrue(hands.done.isEmpty)
+    }
+
+    func testTheComputerRefusesInputWhenTheFieldValueIsUnreadable() async throws {
+        let brain = ScriptedBrain([.actions(#"[{"input":{"index":1,"text":"append"}},{"input":{"index":1,"text":"replace","clear":true}}]"#),
+                                   .actions(#"[{"done":{"text":"Stopped.","success":false}}]"#)])
+        let editor = page("app:com.example.editor", [element(1, "textbox", "Note")])
+        let hands = FakeHands([editor])
+        _ = try await BrainLoop(goal: "Write the note", brain: brain, hands: hands, recall: { _ in [] },
+                                log: { _ in }, place: .computer(app: "Editor")).run()
+        XCTAssertTrue(hands.done.isEmpty)
+        XCTAssertTrue(brain.state(2).contains("field's existing text cannot be read"))
+    }
+
+    func testTheWebAndWindowRejectComputerOnlyKeys() async throws {
+        for place: BrainPlace in [.web, .window(app: "Editor")] {
+            let brain = ScriptedBrain([.actions(#"[{"press_key":{"keys":"Shift+N"}}]"#),
+                                       .actions(#"[{"done":{"text":"Stopped.","success":false}}]"#)])
+            let hands = FakeHands([form])
+            _ = try await BrainLoop(goal: "Check the view", brain: brain, hands: hands, recall: { _ in [] },
+                                    log: { _ in }, place: place).run()
+            XCTAssertTrue(hands.screenActions.isEmpty)
+            XCTAssertTrue(brain.state(2).contains("not available"))
+        }
+    }
+
+    /// The browser's errand is offered the browser's tool and told the browser's instruction, as before.
+    func testTheBrowsersErrandIsAsItWas() async throws {
+        let brain = ScriptedBrain([.actions(#"[{"done": {"text": "Done.", "success": false}}]"#)])
+        _ = try await loop(brain, FakeHands([page("https://shop.test/", [])])).run()
+        XCTAssertEqual(brain.offered, [[BrainPrompt.tool]])
+        XCTAssertEqual(brain.asked.first?.first?["content"]?.string, BrainPrompt.system(maxActions: 5))
+    }
+}
+
 fileprivate extension ProLLMClient.Outcome {
     static func call(_ arguments: String) -> ProLLMClient.Outcome {
         .answered(.init(text: "", toolCalls: [.init(id: "c", name: "AgentOutput", arguments: arguments)],
@@ -479,7 +604,7 @@ fileprivate extension ProLLMClient.Outcome {
 
     /// The check's verdict, as its JSON.
     static func verdict(_ passed: Bool) -> ProLLMClient.Outcome {
-        .answered(.init(text: #"{"reasoning": "r", "verdict": \#(passed), "failure_reason": ""}"#, toolCalls: [],
+        .answered(.init(text: #"{"reasoning":"r","verdict":\#(passed),"failure_reason":"","video_resume_requested":false}"#, toolCalls: [],
                         finishReason: "stop", inputTokens: 1, outputTokens: 1, costUSD: 0))
     }
 }

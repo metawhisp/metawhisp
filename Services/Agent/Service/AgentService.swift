@@ -321,20 +321,26 @@ final class AgentService: ObservableObject {
     /// the new one's `.queued` starts the new one before `start` returns
     /// `.queued`. The errand's events are its account. `output`: what the user
     /// asked it to give — its answer, or a Sheet too (ITER-076 stage 6).
-    func start(goal: String, origin: ErrandOrigin, output: ErrandOutput = .answer, start: URL? = nil) -> ErrandAdmission {
+    func start(goal: String, origin: ErrandOrigin, output: ErrandOutput = .answer, start: URL? = nil,
+               place: ErrandPlace = .web, userWords: String = "") -> ErrandAdmission {
         guard !quitting else { return refuse(.appQuitting) }
         guard !asleep else { return refuse(.macAsleep) }
         guard isPro() else { return refuse(.notPro) }
         let goal = goal.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !goal.isEmpty else { return refuse(.emptyGoal) }
         guard let makeRunner, !switchedOff, settings.isOn() else { return refuse(.unavailable) }
-        return change { admit(goal, origin: origin, output: output, start: start, making: makeRunner) }
+        // ITER-084 — an errand in the user's window waits for none: by its turn the window may be another.
+        if place != .web, running != nil || !queue.waiting.isEmpty { return refuse(.busy) }
+        return change { admit(goal, origin: origin, output: output, start: start, place: place, userWords: userWords,
+                              making: makeRunner) }
     }
 
     private func admit(_ goal: String, origin: ErrandOrigin, output: ErrandOutput, start: URL?,
+                       place: ErrandPlace = .web, userWords: String = "",
                        making makeRunner: @escaping ErrandRunnerFactory) -> ErrandAdmission {
         let at = now()
-        let errand = AgentQueue.Errand(id: UUID(), goal: goal, queuedAt: at, output: output, start: start)
+        let errand = AgentQueue.Errand(id: UUID(), goal: goal, queuedAt: at, output: output, start: start, place: place,
+                                       userWords: userWords)
         let (admission, expired) = queue.submit(errand, now: at)
         endNotStarted(expired)
         switch admission {
@@ -610,6 +616,11 @@ final class AgentService: ObservableObject {
         // one whose agent went off before then, or during any wait below
         // (`stillOn`): no run is made, so no brain.
         guard running === current, stillOn() else { return }
+        // ITER-084 — an errand in the user's window asks no browser and waits for no Allow of one.
+        if current.errand.place != .web {
+            await run(current, in: NoBrowser())
+            return
+        }
         // Nothing asks the browser before the user's Allow (ITER-076 stage
         // 8b): MetaWhisp's own Chrome never starts for an errand not allowed.
         guard await allowed(current), running === current, stillOn() else { return }
@@ -638,9 +649,15 @@ final class AgentService: ObservableObject {
             change { end(current, Self.notLetIn(link.state), record: nil) }
             return
         }
+        await run(current, in: bridge)
+    }
+
+    /// The errand's run in `bridge` — the user's window's errand in `NoBrowser` — to its end.
+    private func run(_ current: Running, in bridge: any BrowserBridge) async {
         let id = current.errand.id
         current.bridge = bridge
         let runner = current.makeRunner(ErrandSetup(id: id, goal: current.errand.goal, bridge: bridge,
+                                                    place: current.errand.place, userWords: current.errand.userWords,
                                                     confirm: { [weak self, weak current] request in
             guard let self, let current else { return nil }
             return await self.ask(request, for: current)

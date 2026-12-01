@@ -12,6 +12,10 @@ struct AgentQueue {
         var output: ErrandOutput = .answer
         /// Where it begins when its goal names no address (`ErrandSetup.start`).
         var start: URL? = nil
+        /// Where it works (ITER-084).
+        var place: ErrandPlace = .web
+        /// The user's own words of the request (ITER-084).
+        var userWords: String = ""
     }
 
     enum Admission: Equatable {

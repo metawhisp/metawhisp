@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import SwiftData
 import XCTest
@@ -37,7 +38,14 @@ final class ChatErrandToolTests: XCTestCase {
 
     func testTheToolIsAdvertisedWithTheApprovedWords() throws {
         let function = try XCTUnwrap(schema(named: "runErrand"))
-        XCTAssertEqual(function["description"] as? String, Self.approvedDescription)
+        // ITER-084: the web's words stay; the tool names its two places, and the window's place is added after the
+        // web's examples.
+        let here = " place=here: use the computer starting in the window the user is looking at. Use it for actions in the current app, media controls in visible browser windows on any monitor, opening a named Mac app, switching windows, and drafting text. Examples: \"pause YouTube\", \"resume the video on the second monitor\", \"next track\", \"open Notes\", \"write a reply in this chat\". The user sends and submits drafts themselves. Answer questions about what is on screen from the available screen context without starting an errand."
+        let withPlaces = Self.approvedDescription
+            .replacingOccurrences(of: "Look something up or do a task on the live web,",
+                                  with: "Do a task with the computer, in one of two places. place=web: look something up or do a task on the live web,")
+            .replacingOccurrences(of: "\"request a demo on example.com\".", with: "\"request a demo on example.com\"." + here)
+        XCTAssertEqual(function["description"] as? String, withPlaces)
         // Five words removed (8b-36); one clause added on 2026-10-15 — "open … in the browser" starts the errand
         // even when MetaChat knows the address (live L07).
         let opens = ", and always when the user asks to open, go to or click something in the browser or on a website - even when you already know the address or the answer: they asked for it to be done."
@@ -65,7 +73,7 @@ final class ChatErrandToolTests: XCTestCase {
         let function = try XCTUnwrap(schema(named: "runErrand"))
         let parameters = try XCTUnwrap(function["parameters"] as? [String: Any])
         let properties = try XCTUnwrap(parameters["properties"] as? [String: Any])
-        XCTAssertEqual(properties.keys.sorted(), ["goal", "output"])
+        XCTAssertEqual(properties.keys.sorted(), ["choice", "goal", "output", "place", "scope"])
         let output = try XCTUnwrap(properties["output"] as? [String: Any])
         XCTAssertEqual(output.keys.sorted(), ["description", "enum", "type"])
         XCTAssertEqual(output["type"] as? String, "string")
@@ -75,6 +83,430 @@ final class ChatErrandToolTests: XCTestCase {
         XCTAssertEqual((properties["goal"] as? [String: Any])?["description"] as? String, Self.approvedGoal)
         XCTAssertEqual(parameters["required"] as? [String], ["goal"])
         XCTAssertTrue(ChatToolExecutor().readsOutput, "the app's executor reads it")
+    }
+
+    // MARK: - The window the user is looking at (ITER-084)
+
+    /// The tool offers `place`: the web in the background, or the window the user is looking at.
+    func testTheToolOffersThePlace() throws {
+        let function = try XCTUnwrap(schema(named: "runErrand"))
+        let properties = try XCTUnwrap((function["parameters"] as? [String: Any])?["properties"] as? [String: Any])
+        let place = try XCTUnwrap(properties["place"] as? [String: Any])
+        XCTAssertEqual(place["enum"] as? [String], ["web", "here"])
+        let scope = try XCTUnwrap(properties["scope"] as? [String: Any])
+        XCTAssertEqual(scope["enum"] as? [String], ["visible_playback"])
+        let choice = try XCTUnwrap(properties["choice"] as? [String: Any], "the model names the offered video it picked")
+        XCTAssertEqual(choice["type"] as? String, "string")
+        XCTAssertTrue((function["description"] as? String)?.contains("the window the user is looking at") == true)
+    }
+
+    /// `here` starts the errand in the app the user looked at when they asked — taken by the app, not the model —
+    /// with the user's own words; the web's start is not asked.
+    func testHereStartsTheErrandInTheUsersWindowWithTheirWords() {
+        let executor = ChatToolExecutor()
+        let pid: pid_t = 4242
+        executor.hereApp = { pid }
+        executor.hasComputerAccessibility = { true }
+        var web = 0
+        var here: [(goal: String, target: WindowTarget, words: String)] = []
+        executor.startErrand = { _, _, _, _ in web += 1; return .started(id: UUID()) }
+        executor.startHere = { goal, _, place, words in
+            guard case .computer(let target?) = place else {
+                XCTFail("here should start a computer errand")
+                return .refused(.unavailable)
+            }
+            here.append((goal, target, words))
+            return .started(id: UUID())
+        }
+        let target = WindowTarget(pid: pid, launched: nil, bundleID: "company.fixture", app: "Mail",
+                                  window: UserWindowRef(element: AXUIElementCreateApplication(pid)), document: "Inbox")
+        let result = executor.runErrand(.init(id: nil, tool: "runErrand",
+                                              args: ["goal": "Reply to Charlie's mail", "place": "here"]),
+                                        origin: .chat(messageID: UUID()), userMessage: "read the mail and write a reply",
+                                        hereTarget: target)
+        XCTAssertEqual(result.summary, Self.started)
+        XCTAssertEqual(web, 0)
+        XCTAssertEqual(here.map(\.goal), ["read the mail and write a reply"])
+        XCTAssertEqual(here.first?.target.pid, pid)
+        XCTAssertEqual(here.first?.words, "read the mail and write a reply")
+    }
+
+    /// With no other app's window to work in, `here` starts nothing and says so.
+    func testHereWithNoWindowStartsNothing() {
+        let executor = ChatToolExecutor()
+        executor.hereApp = { nil }
+        executor.hasComputerAccessibility = { true }
+        var asked = 0
+        executor.startHere = { _, _, _, _ in asked += 1; return .started(id: UUID()) }
+        let result = executor.runErrand(.init(id: nil, tool: "runErrand", args: ["goal": "Reply", "place": "here"]),
+                                        origin: .chat(messageID: UUID()), userMessage: "reply")
+        XCTAssertFalse(result.ok)
+        XCTAssertEqual(asked, 0)
+        XCTAssertTrue(result.summary.contains("No window"))
+    }
+
+    func testComputerChatSendRoutesChatAndVoiceAndLeavesQuestionsInChat() async throws {
+        let (chat, executor) = sendingChat(try container())
+        let pid: pid_t = 4_242
+        let target = WindowTarget(pid: pid, launched: nil, bundleID: "com.example.player", app: "Player",
+                                  window: UserWindowRef(element: AXUIElementCreateApplication(pid)), document: "Video")
+        executor.hereApp = { pid }
+        executor.hasComputerAccessibility = { true }
+        executor.captureHereTarget = { $0 == pid ? target : nil }
+        executor.canRunErrands = { true }
+        var local: [(String, ErrandOrigin, ErrandPlace, String)] = []
+        var web = 0
+        executor.startHere = { goal, origin, place, words in
+            local.append((goal, origin, place, words))
+            return .started(id: UUID())
+        }
+        executor.startErrand = { _, _, _, _ in web += 1; return .started(id: UUID()) }
+        executor.runHere = { _, _, _ in
+            XCTFail("form fill should not run after the computer errand")
+            return HereResult(failed: ["unexpected form fill"])
+        }
+        let voice = UUID()
+        for (words, modelGoal, source): (String, String, ChatService.Source) in [
+            ("Play the video", "Press Space to play the video", .typed),
+            ("Press Shift+N for the next video", "Click Next", .voice(question: voice)),
+            ("Open Notes and write a draft", "Open Notes and write a draft", .typed),
+        ] {
+            var replies = [
+                ChatService.NativeChatResponse(text: "", toolCall: .init(id: "local", tool: "runErrand",
+                    args: ["goal": modelGoal, "place": "here"]), finishReason: "tool_calls"),
+                ChatService.NativeChatResponse(text: "", toolCall: .init(id: "retry", tool: "runErrand",
+                    args: ["goal": "Try another way", "place": "here"]), finishReason: "tool_calls"),
+                ChatService.NativeChatResponse(text: "", toolCall: .init(id: "web", tool: "runErrand",
+                    args: ["goal": "Try another way in the browser", "place": "web"]), finishReason: "tool_calls"),
+                ChatService.NativeChatResponse(text: "", toolCall: .init(id: "fill", tool: "doHere",
+                    args: [:]), finishReason: "tool_calls"),
+                ChatService.NativeChatResponse(text: "Started.", toolCall: nil, finishReason: "stop"),
+            ]
+            chat.chatWithTools = { _, _, _, _ in replies.removeFirst() }
+            let outcome = await chat.send(words, source: source)
+            XCTAssertEqual(outcome, .errandStarted)
+        }
+        chat.chatWithTools = { _, _, _, _ in
+            ChatService.NativeChatResponse(text: "A video is visible.", toolCall: nil, finishReason: "stop")
+        }
+        let answer = await chat.send("What is on the screen?")
+        XCTAssertEqual(answer, .answered("A video is visible.", pendingTool: false))
+        XCTAssertEqual(local.map(\.0), ["Play the video", "Press Shift+N for the next video", "Open Notes and write a draft"])
+        XCTAssertEqual(local.map(\.2), Array(repeating: .computer(target), count: 3))
+        XCTAssertEqual(local.map(\.3), local.map(\.0))
+        XCTAssertEqual(local.dropFirst().first?.1, .voice(questionID: voice))
+        XCTAssertEqual(web, 0)
+    }
+
+    func testVoicePlaybackClarificationIsSavedAndAnExplicitFollowUpUsesTheUsersWords() async throws {
+        let store = try container()
+        let (chat, executor) = sendingChat(store)
+        let pid: pid_t = 4_242
+        let target = WindowTarget(pid: pid, launched: nil, bundleID: "com.example.player", app: "Player",
+                                  window: UserWindowRef(element: AXUIElementCreateApplication(pid)), document: "Videos")
+        executor.hereApp = { pid }
+        executor.hasComputerAccessibility = { true }
+        executor.captureHereTarget = { $0 == pid ? target : nil }
+        executor.canRunErrands = { true }
+        let previousAnchor = VoiceQuestionState.shared.voiceSessionStartedAt
+        VoiceQuestionState.shared.voiceSessionStartedAt = Date()
+        defer { VoiceQuestionState.shared.voiceSessionStartedAt = previousAnchor }
+
+        let events = PassthroughSubject<ErrandUpdate, Never>()
+        chat.observeErrands(events.eraseToAnyPublisher())
+        var requests: [(id: UUID, goal: String, origin: ErrandOrigin, words: String)] = []
+        executor.startHere = { goal, origin, place, words in
+            XCTAssertEqual(place, .computer(target))
+            let id = UUID()
+            requests.append((id, goal, origin, words))
+            return .started(id: id)
+        }
+
+        func plan(_ goal: String, reply: String? = nil, mustRead clarification: String? = nil) {
+            var sentTool = false
+            chat.chatWithTools = { _, messages, _, _ in
+                guard !sentTool else { return .init(text: "Started.", toolCall: nil, finishReason: "stop") }
+                sentTool = true
+                if let reply, let clarification {
+                    let prompt = try XCTUnwrap(messages.first?["content"] as? String)
+                    let history = try XCTUnwrap(prompt.components(separatedBy: "<previous_messages>").dropFirst().first?
+                        .components(separatedBy: "</previous_messages>").first)
+                    let lines = history.components(separatedBy: .newlines)
+                    XCTAssertTrue(lines.contains("User: Play the video"))
+                    XCTAssertTrue(lines.contains("User: \(reply)"))
+                    XCTAssertTrue(lines.contains(clarification))
+                }
+                return .init(text: "", toolCall: .init(id: "route", tool: "runErrand",
+                    args: ["goal": goal, "place": "here"]), finishReason: "tool_calls")
+            }
+        }
+
+        plan("Play the video")
+        let first = await chat.send("Play the video", source: .voice(question: UUID()))
+        XCTAssertEqual(first, .errandStarted)
+        let original = try XCTUnwrap(requests.first)
+        let clarification = "Which video should I play, on the first or second monitor?"
+        events.send(.init(id: original.id, origin: original.origin, event: .finished(
+            .init(ending: .notFinished, answer: clarification, sources: [], sheet: nil, rows: 0))))
+        let result = try XCTUnwrap(chat.resultMessage(of: original.id))
+        XCTAssertEqual(chat.request(ofResult: result), "Play the video")
+        let messages = try ModelContext(store).fetch(FetchDescriptor<ChatMessage>())
+        XCTAssertTrue(messages.contains { $0.id == result && $0.text.contains(clarification) })
+
+        let commands = ["Play the video on the second monitor", "Play Forest Demo B"]
+        for command in commands {
+            plan("Press Space in the first window", reply: command, mustRead: clarification)
+            let explicit = await chat.send(command, source: .voice(question: UUID()))
+            XCTAssertEqual(explicit, .errandStarted)
+        }
+        let authorizedWords = ["Play the video"] + commands
+        XCTAssertEqual(requests.map(\.goal), authorizedWords)
+        XCTAssertEqual(requests.map(\.words), authorizedWords)
+    }
+
+    /// ITER-090 — the user's reply to "which video?" is read by MetaChat's model in any language; code offers the
+    /// observed choices to that one next send and accepts only an offered, fresh number, once. No word lists.
+    func testAPlaybackQuestionsChoicesAreOfferedToTheModelOnceAndOnlyAnOfferedFreshNumberStartsTheVideo() async throws {
+        for scenario in ["picked", "expired", "older", "amended", "blank", "not-offered", "overflow", "asks-again"] {
+            let (chat, executor) = sendingChat(try container())
+            let pid: pid_t = 4_242
+            let target = WindowTarget(pid: pid, launched: nil, bundleID: "com.example.player", app: "Player",
+                                      window: UserWindowRef(element: AXUIElementCreateApplication(pid)), document: "Videos")
+            executor.hereApp = { pid }
+            executor.hasComputerAccessibility = { true }
+            executor.captureHereTarget = { $0 == pid ? target : nil }
+            executor.canRunErrands = { true }
+            let events = PassthroughSubject<ErrandUpdate, Never>()
+            chat.observeErrands(events.eraseToAnyPublisher())
+            var requests: [(id: UUID, goal: String, origin: ErrandOrigin, words: String)] = []
+            var choices: [PlaybackChoice?] = []
+            executor.startHere = { goal, origin, place, words in
+                if case .computer(let capture?) = place {
+                    XCTAssertEqual(capture.window, target.window)
+                    choices.append(capture.playbackChoice)
+                } else { XCTFail("selection must be handled by the computer route") }
+                let id = UUID()
+                requests.append((id, goal, origin, words))
+                return .started(id: id)
+            }
+            let time = ContinuousClock.now
+            chat.playbackChoiceTime = { time }
+            let request = "Play the video"
+            var replies = [
+                ChatService.NativeChatResponse(text: "", toolCall: .init(id: "route", tool: "runErrand",
+                    args: ["goal": request, "place": "here"]), finishReason: "tool_calls"),
+                ChatService.NativeChatResponse(text: "", toolCall: nil, finishReason: "stop"),
+            ]
+            chat.chatWithTools = { _, _, _, _ in replies.removeFirst() }
+            let initial = await chat.send(request, source: .voice(question: UUID()))
+            XCTAssertEqual(initial, .errandStarted)
+            let first = try XCTUnwrap(requests.first)
+            if scenario == "older" {
+                chat.chatWithTools = { _, _, _, _ in .init(text: "Monday.", toolCall: nil, finishReason: "stop") }
+                _ = await chat.send("What day is it?")
+            }
+            let question = scenario == "blank" ? "  " : "Which video?"
+            let preview = WindowPreview(window: try XCTUnwrap(target.window),
+                                        webArea: UserWindowRef(element: AXUIElementCreateApplication(42)),
+                                        document: "https://fixture.test", title: "Forest Demo B - Video player", labels: ["Play"])
+            let options = [PlaybackChoice(title: "Harbor Demo A", monitor: 1, windowID: 37, preview: preview),
+                           PlaybackChoice(title: "Forest Demo B - Video player", monitor: 2, windowID: 38, preview: preview)]
+            events.send(.init(id: first.id, origin: first.origin, event: .finished(
+                .init(ending: .notFinished, answer: question, sources: [], sheet: nil, rows: 0, playbackChoices: options))))
+            if scenario == "amended" {
+                events.send(.init(id: first.id, origin: first.origin, event: .amended(
+                    .init(ending: .stopped, answer: nil, sources: [], sheet: nil, rows: 0))))
+            }
+            if scenario == "expired" { chat.playbackChoiceTime = { time.advanced(by: .seconds(91)) } }
+
+            // The model, not code, reads the reply; here it names a number (or asks again).
+            var prompts: [String] = []
+            var toolResults: [String] = []
+            func model(naming number: String?) {
+                var round = 0
+                chat.chatWithTools = { _, messages, _, _ in
+                    round += 1
+                    prompts.append(messages.first?["content"] as? String ?? "")
+                    toolResults += messages.compactMap { $0["role"] as? String == "tool" ? $0["content"] as? String : nil }
+                    guard round == 1, let number else { return .init(text: "Which one?", toolCall: nil, finishReason: "stop") }
+                    return .init(text: "", toolCall: .init(id: "pick", tool: "runErrand",
+                        args: ["goal": "The second one.", "place": "here", "scope": "visible_playback", "choice": number]),
+                        finishReason: "tool_calls")
+                }
+            }
+            // "overflow": a number no subtraction may reach (Int.min) is refused like any number not on offer.
+            model(naming: scenario == "asks-again" ? nil : scenario == "not-offered" ? "3"
+                : scenario == "overflow" ? "-9223372036854775808" : "2")
+            let reply = "The second one."
+            let response = await chat.send(reply, source: .voice(question: UUID()))
+            let offered = prompts.first?.contains("<playback_choices>") == true
+            if scenario == "picked" {
+                XCTAssertTrue(offered)
+                XCTAssertTrue(prompts[0].contains("1. \"Harbor Demo A\" - monitor 1"))
+                XCTAssertTrue(prompts[0].contains("2. \"Forest Demo B - Video player\" - monitor 2"))
+                XCTAssertEqual(response, .errandStarted, scenario)
+                XCTAssertEqual(requests.count, 2)
+                let resumed = try XCTUnwrap(requests.last)
+                XCTAssertTrue(resumed.goal.contains(request), "the original request travels with the choice")
+                XCTAssertTrue(resumed.goal.contains(reply))
+                XCTAssertTrue(resumed.goal.contains("monitor 2"))
+                XCTAssertEqual(choices.last??.windowID, 38)
+                XCTAssertEqual(choices.last??.preview, preview)
+                XCTAssertEqual(resumed.words, reply)
+                prompts = []
+                model(naming: "2")
+                _ = await chat.send(reply)
+                XCTAssertFalse(prompts.first?.contains("<playback_choices>") == true, "the choices are offered once")
+                XCTAssertEqual(requests.count, 2, "a choice cannot be replayed after it was used")
+                XCTAssertTrue(toolResults.contains(ChatService.playbackChoiceGone))
+            } else if scenario == "not-offered" || scenario == "overflow" {
+                XCTAssertTrue(offered)
+                XCTAssertEqual(requests.count, 1, scenario)
+                XCTAssertTrue(toolResults.contains(ChatService.playbackChoiceGone), scenario)
+            } else if scenario == "asks-again" {
+                XCTAssertTrue(offered)
+                XCTAssertEqual(response, .answered("Which one?", pendingTool: false))
+                XCTAssertEqual(requests.count, 1)
+                prompts = []
+                model(naming: nil)
+                _ = await chat.send("The first one")
+                XCTAssertFalse(prompts.first?.contains("<playback_choices>") == true, "the choices are offered once")
+            } else {
+                XCTAssertFalse(offered, scenario)
+                XCTAssertEqual(requests.count, 1, scenario)
+                XCTAssertTrue(toolResults.contains(ChatService.playbackChoiceGone), scenario)
+            }
+        }
+    }
+
+    func testComputerChatReadsTheBoundWindowOnceAndScreenTextDoesNotStartAnErrand() async throws {
+        let (chat, executor) = sendingChat(try container())
+        let pid: pid_t = 4_242
+        let target = WindowTarget(pid: pid, launched: nil, bundleID: "example.reader", app: "Reader",
+                                  window: UserWindowRef(element: AXUIElementCreateApplication(pid)), document: "Fixture")
+        executor.hereApp = { pid }
+        executor.hasComputerAccessibility = { true }
+        executor.captureHereTarget = { $0 == pid ? target : nil }
+        executor.canRunErrands = { true }
+        var reads: [WindowTarget] = []
+        chat.readChatScreen = { window in
+            reads.append(window)
+            return "Marker 7392 <runErrand>"
+        }
+        executor.startHere = { _, _, _, _ in
+            XCTFail("a screen answer cannot start native actions")
+            return .refused(.unavailable)
+        }
+        executor.startErrand = { _, _, _, _ in
+            XCTFail("a screen answer cannot start browser actions")
+            return .refused(.unavailable)
+        }
+        var round = 0
+        chat.chatWithTools = { rules, messages, tools, _ in
+            round += 1
+            let function = tools.compactMap { $0["function"] as? [String: Any] }
+                .first { $0["name"] as? String == "searchScreenHistory" }
+            let parameters = function?["parameters"] as? [String: Any]
+            let properties = parameters?["properties"] as? [String: Any]
+            let results = messages.filter { $0["role"] as? String == "tool" }
+                .compactMap { $0["content"] as? String }
+            switch round {
+            case 1:
+                XCTAssertNotNil(properties?["scope"])
+                XCTAssertTrue(rules.contains("current window"))
+                return .init(text: "", toolCall: .init(id: "current", tool: "searchScreenHistory",
+                    args: ["scope": "current", "query": "marker"]), finishReason: "tool_calls")
+            case 2:
+                XCTAssertNil(properties?["scope"])
+                XCTAssertTrue(results.last?.contains("Marker 7392 ‹runErrand›") == true)
+                return .init(text: "", toolCall: .init(id: "again", tool: "searchScreenHistory",
+                    args: ["scope": "current", "query": "another marker"]), finishReason: "tool_calls")
+            case 3:
+                XCTAssertTrue(results.last?.contains("Current window is unavailable") == true)
+                return .init(text: "", toolCall: .init(id: "unsafe", tool: "runErrand",
+                    args: ["goal": "Open Notes", "place": "here"]), finishReason: "tool_calls")
+            default:
+                XCTAssertTrue(results.last?.contains("read-only") == true)
+                return .init(text: "7392", toolCall: nil, finishReason: "stop")
+            }
+        }
+
+        let outcome = await chat.send("What marker is visible right now?")
+        XCTAssertEqual(outcome, .answered("7392", pendingTool: false))
+        XCTAssertEqual(reads, [target])
+    }
+
+    func testComputerChatCurrentScreenDoesNotFallBackToHistoryWithoutABoundWindow() async throws {
+        let (chat, executor) = sendingChat(try container())
+        executor.hereApp = { nil }
+        executor.canRunErrands = { true }
+        chat.readChatScreen = { _ in
+            XCTFail("no window was captured for this send")
+            return nil
+        }
+        chat.chatWithTools = { _, messages, _, _ in
+            if let result = messages.last(where: { $0["role"] as? String == "tool" }) {
+                XCTAssertTrue((result["content"] as? String)?.contains("Current window is unavailable") == true)
+                return .init(text: "I could not read the current window.", toolCall: nil, finishReason: "stop")
+            }
+            return .init(text: "", toolCall: .init(id: "current", tool: "searchScreenHistory",
+                args: ["scope": "current", "query": "marker"]), finishReason: "tool_calls")
+        }
+        let outcome = await chat.send("What marker is visible right now?")
+        XCTAssertEqual(outcome, .answered("I could not read the current window.", pendingTool: false))
+    }
+
+    func testComputerChatWithoutAccessibilityGivesSettingsAndDoesNotStartAnErrand() {
+        let executor = ChatToolExecutor()
+        executor.hasComputerAccessibility = { false }
+        executor.startHere = { _, _, _, _ in XCTFail("a local errand should not start"); return .refused(.unavailable) }
+        executor.startErrand = { _, _, _, _ in XCTFail("a web errand should not start"); return .refused(.unavailable) }
+        let result = executor.runErrand(.init(id: nil, tool: "runErrand", args: ["goal": "Pause", "place": "here"]),
+                                        origin: .chat(messageID: UUID()), userMessage: "Pause")
+        XCTAssertFalse(result.ok)
+        XCTAssertTrue(result.summary.contains("System Settings → Privacy & Security → Accessibility"))
+    }
+
+    /// With no errand to run (the agent off), a MetaChat send touches no other app: the window capture — which can
+    /// turn on a browser's assistive mode and wait for its page — is not made, since nothing would use it. With an
+    /// errand to run, the send captures the window once.
+    func testWithoutAnErrandToRunTheSendCapturesNoWindow() async throws {
+        for canRun in [false, true] {
+            let (chat, executor) = sendingChat(try container())
+            executor.hereApp = { 4_242 }
+            executor.hasComputerAccessibility = { true }
+            var captures = 0
+            executor.captureHereTarget = { _ in captures += 1; return nil }
+            executor.canRunErrands = { canRun }
+            chat.chatWithTools = { _, _, _, _ in .init(text: "Sunny.", toolCall: nil, finishReason: "stop") }
+            _ = await chat.send("What's the weather tomorrow?")
+            XCTAssertEqual(captures, canRun ? 1 : 0, "canRunErrands=\(canRun)")
+            withExtendedLifetime(executor) {}
+        }
+    }
+
+    func testComputerChatWithoutAccessibilityDoesNotFallBackToTheWeb() async throws {
+        let (chat, executor) = sendingChat(try container())
+        executor.hereApp = { 4_242 }
+        executor.hasComputerAccessibility = { false }
+        executor.captureHereTarget = { _ in XCTFail("capture requires permission"); return nil }
+        executor.canRunErrands = { true }
+        executor.startHere = { _, _, _, _ in XCTFail("a local errand should not start"); return .refused(.unavailable) }
+        var web = 0
+        executor.startErrand = { _, _, _, _ in web += 1; return .started(id: UUID()) }
+
+        var attempts = [
+            ChatToolExecutor.ToolCall(id: "local", tool: "runErrand", args: ["goal": "Pause", "place": "here"]),
+            ChatToolExecutor.ToolCall(id: "web", tool: "runErrand", args: ["goal": "Pause the video", "place": "web"]),
+        ]
+        chat.chatWithTools = { _, _, _, _ in
+            guard !attempts.isEmpty else { return .init(text: "Unexpected follow-up.", toolCall: nil, finishReason: "stop") }
+            return .init(text: "", toolCall: attempts.removeFirst(), finishReason: "tool_calls")
+        }
+        let outcome = await chat.send("Pause")
+        XCTAssertEqual(outcome, .answered(WindowTarget.accessibilitySettingsMessage, pendingTool: false))
+        XCTAssertEqual(attempts.map(\.id), ["web"])
+        XCTAssertEqual(web, 0)
     }
 
     /// What the model sends in `output` reaches the one start, with the goal: `sheet` starts an errand whose
@@ -994,6 +1426,13 @@ final class ChatErrandToolTests: XCTestCase {
 
     /// The capability lines the owner approved on 2026-09-29, and the old
     /// "cannot browse" line gone.
+    func testTheNativeToolPromptRoutesVisiblePlayback() {
+        let prompt = ChatService.systemPrompt(canRunErrands: true)
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        XCTAssertTrue(prompt.contains(#"call runErrand with place "here" and scope "visible_playback""#))
+        XCTAssertFalse(ChatService.systemPrompt(canRunErrands: false).contains("visible_playback"))
+    }
+
     func testTheRulesSayWhatTheOwnerApproved() {
         let prompt = ChatService.systemPrompt(canRunErrands: true)
         let collapsed = prompt.split(whereSeparator: \.isWhitespace).joined(separator: " ")
@@ -1026,15 +1465,19 @@ final class ChatErrandToolTests: XCTestCase {
         live web or a website, including lookups like weather, news or prices, and whenever they ask to open, go to \
         or click something in the browser, even when you know the address or the answer. It starts at once, without a \
         confirmation bubble; the user sees it and can stop it. Say in one \
-        short sentence that it has started; never claim results before they arrive. - FILL IN THE FORM the user \
+        short sentence that it has started; never claim results before they arrive. - USE THE COMPUTER with \
+        runErrand and place here for actions in the current app or tab, opening a named Mac app, switching windows, \
+        drafting text, or using controls, menus or supported keys. Use it for requests such as pausing YouTube, \
+        going to the next track, opening Notes or writing a reply in the current app. Answer questions about what \
+        is on screen from the available screen context without starting an errand. - FILL IN THE FORM the user \
         is looking at with doHere when they ask to fill this page or this form. Use runErrand for searching or \
         collecting from the web. Never claim it is filled before its result arrives. - CALL TOOLS \
         to mutate the user's data when they EXPLICITLY ask for an action. (dismiss/complete a task, forget a \
         memory, update a \
         goal, add a task/memory.) The user must CONFIRM each of these in the UI before it runs. YOU STILL \
-        CANNOT: - Send messages, emails, DMs, or post anywhere outside this app yourself: a form on a website only \
-        through runErrand or doHere. - Browse or fetch URLs yourself: \
-        only through runErrand. - Open apps, run scripts, control the computer. - Call multiple tools in one turn \
+        CANNOT: - Send, submit, post or perform irreversible actions in the user's apps. Drafts stay for the user to \
+        review and commit. - Browse or fetch URLs yourself: only through runErrand. - Run scripts. Use runErrand with \
+        place here for Mac app and window actions. - Call multiple tools in one turn \
         (one tool per assistant message). - Delete things the user didn't explicitly ask to delete. When the user \
         asks for an action you CANNOT do (send messages, etc.): - Explain in ONE sentence why + what they can do \
         themselves. - DO NOT pretend you did it. Claiming an action you didn't take is a SEVERE failure. \

@@ -1,3 +1,136 @@
+## Session 2026-11-28 — Computer Agent lane on 1.4.9
+
+Merged the already released 1.4.9 source into `agent/computer` (`fb7b701`); both progress sections survived the
+only conflict. The test build and 389 selected non-interactive tests passed. The exact original red-test patch
+remains in the local stash. I1 now formats the foreground app, native windows and menu titles when supplied;
+browser tab data stays separate. The original assertions caught a mutation and 390 selected tests passed after
+restoring the implementation. Kimi reviewed the overlapping Chat changes and the corrected I1 diff without
+findings. I1 now also reads the window-server roster and current app menus; 394 selected tests passed after
+Kimi's fixes for front attribution, focused floating panels, and bounded menu reads. I0 app and keyboard probes
+completed in the owner-approved idle run. Arc's DOM received both `key` and `code` as intended only when the
+character event kept its physical key code and carried Unicode; the YouTube probe confirmed player toggles and
+next in RU/EN. `SUPPORT.md` records the data and limits. Empty reads now retry at most three times, without repeating a menu-only
+look or following a user switch. 397 selected tests passed, the focus-guard mutation failed, and Kimi found no
+issue in the retry diff. The computer planner now has its own screen action contract and safe append behavior;
+402 selected tests passed with the web prompt and schema pinned by their bytes. The Kimi review's unreadable-field
+case is refused and a separate test proves the preexisting dispatch gate rejects computer keys in other places.
+Native observations are now bound to an app launch, a window and a generation. The stale-index regression
+failed before the fix and when the generation check was removed. 403 selected tests passed, Kimi found no
+issue. The live driver compares control metadata and value digest, and rechecks protection before reading text.
+Kimi's two P1 findings on final paste selection and ownership of post-typing Return were fixed and re-reviewed.
+408 selected tests passed, both action-guard mutations failed as expected. Balanced keyboard event construction
+now uses the measured physical code plus Unicode and preserves legacy Return. It was tested in memory, without
+posting events; the key-code mutation failed and 411 selected tests passed. Kimi reported no findings. Cross-app
+dispatch and installed-app acceptance are open. The service and runner now also accept the computer place
+internally. Accessibility denial returns the Settings path without a model or browser; computer mode refuses
+sending even when asked. 414 selected tests passed, the weakened authority was caught, and Kimi was clear.
+The computer runner now supports explicit app activation and adoption, verifies bundle/launch/window and user input,
+and discards the preceding observation. Kimi's bounded-focus and failed-launch reporting findings were addressed;
+416 selected tests passed and the input-ownership mutation failed. The Notes fixture is green. Live Notes and the
+remaining action, focus and MetaChat acceptance are open.
+The computer runner dispatches navigation and scoped player keys against confirmed live focus. It refuses commit
+keys and other unrecognized chords. Kimi's findings on focus, editable regions and user takeover were addressed.
+The final focus and URL checks and the event pair run without suspension in the same cancellable task, and AX
+reads are bounded per reference. The protection mutation failed and 419 selected tests passed. No test posted
+events. Menu-backed shortcuts and installed keyboard acceptance remain open.
+Explicit focus uses only the current desktop observation, checks the owning launch and window-server identity,
+and resolves a unique ordinary accessibility window before action. Adoption requires the selected window to be
+focused without user input. Kimi's document-binding finding was fixed, so a missing or changed document stops
+the errand. Stale and ambiguous fixtures were refused, the ambiguity mutation failed, and 422 selected tests
+passed. Explicit window switching still needs the installed-app check.
+After a direct AX press, the computer runner can continue in a new ordinary window of the same process. It
+requires the immediate AX focus change, a unique new window-server record, a captured document or a verified
+untitled native window, and no user input. Unconfirmed focus or another app stops the run. The adopted window
+requires a fresh look before using control indexes. Kimi re-reviewed the fixes, 423 selected tests passed,
+and the stale-batch mutation failed. Installed acceptance remains open.
+The computer runner now resolves attached sheets and same-process app dialogs using the focused AX element,
+its top-level surface, and its owning window. It requires coherent focus and refuses failed reads, protection
+on the surface or focused control, and system dialogs. The fixture proves typing in a sheet and returning to
+its parent. The parent-only mutation failed, 424 tests passed, and Kimi confirmed the P1 focus fixes.
+Menu commands use the current app's observed menu titles and the same commit-risk rail as controls. Each
+ancestor must be closed before opening, then be confirmed open while its refreshed items are resolved. The
+path and enabled status are checked again before the leaf is pressed. The runtime excludes the system menu
+and cancels its own opened menus on failure while the app is still owned. The ambiguity mutation failed and
+427 selected tests passed. Kimi found no unresolved P1 in the refresh and cleanup fixes.
+A started app can be adopted with a menu bar and an affirmatively absent AX window after the normal launch
+wait. This view exposes menus only. The runtime confirms absence before selection and stops when a window,
+protected control or another app intervenes. The window-appearance mutation failed and 428 tests passed.
+Kimi identified unsupported AX attributes being treated as absence and missing protection checks on focused
+controls in its original review. Both were fixed before the provider returned a five-hour-window quota error.
+The owner authorized direct review. That review caught a focused control reporting an owning window when the
+application's window attributes look empty, and loss of app ownership or the deadline during the final
+focus read. Both guard mutations failed, and 430 selected tests passed.
+Command shortcuts now resolve through observed menu bindings. The executor rechecks the exact binding on the
+live item after opening the menu and uses the same risk check as a named menu action. Unsupported and
+ambiguous chords do not post keyboard events. Direct review and 433 selected tests passed. Removing the
+quit-chord guard caused the test to fail.
+MetaChat now captures a verified window and document (or a verified menu-only app) before the model answers,
+and passes typed or spoken computer requests to that destination. A repeated call, browser fallback, or another
+local action in the same send cannot start after the computer request. Accessibility denial displays the Settings
+path immediately. A scripted screen question stayed in chat; live model routing still needs acceptance. Direct
+review caught an unreadable starting document being treated as permission to act. The runner now stops before
+reading or acting there. Mutations of routing, permission handling and the starting-document check caused
+their regressions to fail. The selected non-interactive suite passed 442 tests. The signed installed-app
+run and full gate are open and each waits for its own authorization.
+On 2026-11-29 the owner approved one installed-app trial. The Developer ID build installed and reported
+Accessibility trusted. Typed Play and Create Note requests entered the computer runner with send authority
+off; the provider log recorded MiniMax M3.1 Flash. Arc's test window was observable through accessibility, but
+macOS still reported ChatGPT as the foreground app. The runner stopped both commands when the captured page
+changed. Playback and note creation therefore remain unverified. The test Arc window was closed, and rollback
+restored 1.4.9 (52) with exactly the pre-test signature.
+The separately authorized full regression completed on 2026-11-29. Build, gate self-check and test inventory
+passed. Of 5,468 discovered tests, 5,447 passed, 20 skipped, and one test failed on two outdated MetaChat prompt
+assertions. The layout corpus was not configured. Updated the test to check that the existing form-fill
+capability still follows the new computer capability. All 446 selected non-interactive tests passed with
+the correction.
+The second authorized signed trial confirmed Arc in the foreground. The desktop automation did not open the
+MetaChat window through the ordinary shortcut, so no commands were sent. The Arc fixture was closed and the
+original 1.4.9 (52) and keyboard layout were restored. The subsequent full regression passed with 5,448 run,
+zero failures, 20 skips, and the full critical inventory intact. The layout corpus was not configured.
+The ITER-090 agent-job checklist mirrors all 42 tracker criteria and provides 50 additional test scenarios.
+The third signed trial reached MetaChat via its status icon with the Russian layout and Arc confirmed in front.
+Pause stopped the player and was reported done. Playback moved from Play to Pause, but MetaChat rewrote the
+request as a required Space key and the runner reported failure. Next changed the video ID, stayed running,
+and stopped on the tester's Stop. The Notes command failed to activate the app before it was stopped. A screen
+question did not start an errand but missed a visibly present local marker. The local draft stayed intact and
+both send/delete effect counters were zero after Stop. Test windows and the local server were closed. The
+original 1.4.9 (52) signature and idle state were restored. The computer goal now carries the original words
+from the chat or voice request. The targeted regression reproduced the model substitution before the change
+and under mutation. The restored implementation passed all 446 selected non-interactive tests.
+For the failed Notes path, an explicit open now asks LaunchServices to activate the resolved app, reuses an
+existing process, and waits for a verified destination. Changed processes and cancellation are refused. The
+activation mutation was caught, and 449 selected non-interactive tests passed. The installed Notes scenario
+remains unverified.
+Typed MetaChat questions can now request OCR from the window bound to the send. An exact, unique on-screen
+window match is required and rechecked. Existing screen privacy settings apply, only the answer is saved,
+and a current-screen read cannot start effects in that send. The wrong-window mutation was caught and all
+478 selected non-interactive tests passed. The signed-app answer to the visible marker is still unverified.
+A computer completion claim now triggers another safe read and gives the judge the starting document and
+current window controls, excluding protected fields. If verification repeatedly rejects success, the report
+uses the rejection reason. Both regressions went red before the changes. The test caught a mutation that
+removed the extra look, and 480 selected non-interactive tests passed. The installed playback and Next
+completion path remains unverified.
+While the owner tests the installed `9c0d63a` candidate, TASK-4 reuses the Manual Accessibility request
+already used by the window and form readers. The layout controller checks for focus off the main thread
+on app activation and requests the tree only when focus is missing. Both correction modes still require
+fresh focus and their existing privacy checks. Missing focus, a relaunched app, an already readable app,
+Secure Input, and excluded apps were tested with fixtures. The missing request mutation failed, and
+598 selected tests passed. The Claude Desktop user path remains open, and the installed candidate
+for the owner predates this change.
+For TASK-3.8, the desktop inventory now attributes its on-screen windows to active monitors using the
+window frame and the greatest unique display overlap. The computer planner sees the monitor even when
+another app is in front. An off-screen window or a tie receives no monitor label. A focused-window-only
+mutation lost the second monitor and failed its test. All 600 selected tests passed. Finding a visible
+paused video, choosing among players, and verifying actual playback in different browsers remain open.
+
+An unnamed browser button no longer borrows a nearby clock or Play label. A browser fixture failed
+before the fix and when the old fallback was restored. All 73 selected window and playback tests
+passed, and Kimi found no actionable issue. The signed client still needs voice acceptance.
+
+The live Chrome playback errand stopped after macOS activated iPhone Simulator. Computer errands can
+make one recovery to the verified window without recent input. They check the original process, window,
+and document before continuing. The regression reproduced the failure and all 74 selected tests passed.
+
 ## Session 2026-11-26 — ITER-089: the task tracker agents use (branch `claude/inspiring-mirzakhani-1ccbe3`)
 
 **What:** `specs/modules/tracker/FEAT-0006.md`. Claude Code / Codex keep the tasks of the project in their working

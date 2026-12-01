@@ -2,6 +2,62 @@ import XCTest
 @testable import MetaWhisp
 
 final class FocusedTextGatewayTests: XCTestCase {
+    @MainActor
+    func test_missingFocusedElementRequestsManualAccessibilityAndWaitsForALiveRead() {
+        let app = LayoutFocusAccess.Application(pid: 42, launched: Date(), bundleID: "example.editor")
+        var requests: [LayoutFocusAccess.Application] = []
+        let access = LayoutFocusAccess(requestPreparation: { requests.append($0) })
+        var reads = 0
+        var focused: Int?
+        func read() -> Int? {
+            access.read(in: app, ownBundleID: "example.self", secureInput: false) {
+                reads += 1
+                return focused
+            }
+        }
+
+        XCTAssertNil(read())
+        XCTAssertNil(read())
+        XCTAssertEqual(requests, [app])
+        focused = 7
+        XCTAssertEqual(read(), 7)
+        XCTAssertEqual(requests, [app])
+        XCTAssertEqual(reads, 3)
+    }
+
+    @MainActor
+    func test_alreadyFocusedAppIsUnchangedAndRelaunchCanRequestPreparation() {
+        let launched = Date(timeIntervalSince1970: 12)
+        let original = LayoutFocusAccess.Application(pid: 42, launched: launched, bundleID: "example.editor")
+        let relaunched = LayoutFocusAccess.Application(pid: 42, launched: launched.addingTimeInterval(1),
+                                                       bundleID: original.bundleID)
+        var requests: [LayoutFocusAccess.Application] = []
+        let access = LayoutFocusAccess(requestPreparation: { requests.append($0) })
+        let existing = access.read(in: original, ownBundleID: "example.self", secureInput: false) { "field" }
+        XCTAssertEqual(existing, "field")
+        XCTAssertTrue(requests.isEmpty)
+
+        let firstMissing: String? = access.read(in: original, ownBundleID: nil, secureInput: false) { nil }
+        let secondMissing: String? = access.read(in: relaunched, ownBundleID: nil, secureInput: false) { nil }
+        XCTAssertNil(firstMissing)
+        XCTAssertNil(secondMissing)
+        XCTAssertEqual(requests, [original, relaunched])
+    }
+
+    @MainActor
+    func test_secureInputExcludedAppAndOwnAppCannotReadOrPrepareFocus() {
+        let launched = Date(timeIntervalSince1970: 12)
+        let access = LayoutFocusAccess(requestPreparation: { _ in XCTFail("must not enable AX") })
+        for (bundle, secure) in [("example.editor", true), ("com.apple.Terminal", false), ("example.self", false)] {
+            let app = LayoutFocusAccess.Application(pid: 42, launched: launched, bundleID: bundle)
+            let result: Int? = access.read(in: app, ownBundleID: "example.self", secureInput: secure) {
+                XCTFail("must not read focus")
+                return 7
+            }
+            XCTAssertNil(result)
+        }
+    }
+
     func test_contextWindowBoundsReadsOnlyTheImmediateTextBeforeCaret() {
         XCTAssertEqual(
             LayoutContextWindow.plan(beforeCaretUTF16Offset: 260, maximumLength: 128),

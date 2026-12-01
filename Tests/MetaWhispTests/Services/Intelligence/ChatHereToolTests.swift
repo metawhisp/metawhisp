@@ -56,7 +56,10 @@ final class ChatHereToolTests: XCTestCase {
     /// the rules are as released.
     func testTheCapabilityLineFollowsTheErrandsInItsPendingWords() throws {
         let rules = ChatService.systemPrompt(canRunErrands: true)
-        XCTAssertTrue(rules.contains("  claim results before they arrive.\n" + Self.capability + "\n- CALL TOOLS"))
+        // The computer capability comes between the browser errand and form filling.
+        XCTAssertTrue(rules.contains("  claim results before they arrive.\n- USE THE COMPUTER with runErrand and place here"))
+        XCTAssertTrue(rules.contains("  screen from the available screen context without starting an errand.\n"
+                                     + Self.capability + "\n- CALL TOOLS"))
         XCTAssertFalse(ChatService.systemPrompt(canRunErrands: false).contains("doHere"))
 
     }
@@ -66,8 +69,10 @@ final class ChatHereToolTests: XCTestCase {
     /// sentence as "list the values from the screen's OCR". Without a run the sentence is as released.
     func testWithARunTheScreenRuleSendsAFormFillToDoHere() {
         let toPaste = "For form-fill requests, return the values the user should paste, organized field by field."
-        let toDoHere = "For form-fill requests, call doHere when it is in your tools; only without it, return the values "
-            + "the user should paste, organized field by field."
+        // ITER-084: writing, answering and replying in the user's window go to runErrand with place here.
+        let toDoHere = "For form-fill requests, call doHere when it is in your tools; to write, answer or reply in the "
+            + "window the user is looking at (a mail, a message, a field), call runErrand with place here; only "
+            + "without them, return the values the user should paste, organized field by field."
         let rules = ChatService.systemPrompt(canRunErrands: true)
         XCTAssertTrue(rules.contains(toDoHere))
         XCTAssertFalse(rules.contains(toPaste))

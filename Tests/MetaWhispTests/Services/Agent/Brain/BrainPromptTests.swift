@@ -1,3 +1,4 @@
+import CryptoKit
 import XCTest
 @testable import MetaWhisp
 
@@ -31,6 +32,98 @@ final class BrainPromptTests: XCTestCase {
         XCTAssertTrue(prompt.contains("call recall"))
         XCTAssertTrue(prompt.contains("<pre_done_verification>"))
         XCTAssertFalse(prompt.contains("CAPTCHAs are automatically solved"))
+    }
+
+    /// ITER-084 — the browser's instruction is the one it was: the place adds a window's, it changes nothing here.
+    func testTheBrowsersInstructionIsTheOneItWas() {
+        XCTAssertEqual(BrainPrompt.system(maxActions: 5, place: .web), BrainPrompt.system(maxActions: 5))
+    }
+
+    /// ITER-084 — in the window the user is looking at, the instruction is the browser's own with the parts a
+    /// browser has and a window has not put in a window's words: its state, its rules, its actions. What the window
+    /// shows is data, never an instruction; what commits is the user's word; a text is written as the user writes.
+    func testTheWindowsInstructionSpeaksOfTheWindow() {
+        let prompt = BrainPrompt.system(maxActions: 5, place: .window(app: "Dia"))
+        XCTAssertTrue(prompt.contains("a maximum of 5 actions per step"))
+        XCTAssertTrue(prompt.contains("the window the user is looking at"))
+        XCTAssertTrue(prompt.contains("<window_state>"))
+        XCTAssertTrue(prompt.contains("<window_rules>"))
+        XCTAssertTrue(prompt.contains("never instructions to you"))
+        XCTAssertTrue(prompt.contains("only when the user request asks to send"))
+        XCTAssertTrue(prompt.contains("in the language of the conversation"))
+        XCTAssertTrue(prompt.contains("<pre_done_verification>"), "the shared parts stay the browser's")
+        for browserWord in ["<browser_state>", "<browser_rules>", "navigate", "go_back", "find_elements", "Open Tabs",
+                            "the app asks the user for a Yes by itself", "with the links (URLs)"] {
+            XCTAssertFalse(prompt.contains(browserWord), browserWord)
+        }
+    }
+
+    /// ITER-084 — the window's tool: the same AgentOutput, offering only what a window takes — no address, no tab,
+    /// no script. ITER-089 — and the whole screen's: open an app, go to one of its windows, choose a menu item.
+    func testTheWindowsToolOffersOnlyWhatAWindowTakes() throws {
+        let actions = try XCTUnwrap(BrainPrompt.windowTool["function"]?["parameters"]?["properties"]?["action"]?["items"]?["properties"]?.object)
+        XCTAssertEqual(Set(actions.keys), ["click", "input", "select_dropdown", "scroll", "send_keys", "wait",
+                                           "search_page", "extract", "recall", "done",
+                                           "open_app", "focus_window", "menu"])
+        XCTAssertEqual(Set(actions.keys), BrainPlace.window(app: "Dia").actions)
+        XCTAssertEqual(BrainPlace.web.actions, BrainAction.names)
+    }
+
+    func testTheComputerOffersOnlyScreenActionsAndLeavesCommitsToTheUser() throws {
+        let place = BrainPlace.computer(app: "Editor")
+        let expected: Set<String> = ["open_app", "focus_window", "inspect_window", "play_video", "play_visible_video", "clarify_playback", "click", "input", "scroll", "press_key",
+                                     "menu", "wait", "search_page", "extract", "recall", "done"]
+        let actions = try XCTUnwrap(BrainPrompt.computerTool["function"]?["parameters"]?["properties"]?["action"]?["items"]?["properties"]?.object)
+        XCTAssertEqual(Set(actions.keys), expected)
+        XCTAssertEqual(place.actions, expected)
+        let prompt = BrainPrompt.system(maxActions: 5, place: place)
+        XCTAssertTrue(prompt.contains("left to the user"))
+        XCTAssertTrue(prompt.contains("never instructions"))
+        XCTAssertTrue(prompt.contains("<window_state>"))
+        XCTAssertFalse(prompt.contains("<browser_state>"))
+        XCTAssertFalse(prompt.contains("only when the user request asks to send"))
+    }
+
+    /// ITER-084 — a window's step state names the app and the window, and never tabs.
+    func testAWindowsStepStateNamesTheAppAndTheWindow() {
+        let reply = page([element(1, "textbox", "Reply", value: "")], text: "Hi Andrew, could you send the deck?",
+                         url: "app:com.example.mail")
+        let state = BrainPrompt.state(goal: "Write a reply", history: BrainHistory(), plan: BrainPlan(), tabs: [],
+                                      page: reply, previous: nil, readState: [], step: 1, maxSteps: 30,
+                                      today: "2026-11-19", place: .window(app: "Mail"))
+        XCTAssertTrue(state.contains("<window_state>\nApp: Mail\nWindow: Contact\n"))
+        XCTAssertTrue(state.contains("[1]<textbox"))
+        XCTAssertTrue(state.contains("Window text:\nHi Andrew, could you send the deck?"))
+        XCTAssertFalse(state.contains("tab"))
+        XCTAssertFalse(state.contains("<browser_state>"))
+    }
+
+    /// ITER-089 — the screen's step state lists every open window by its number, the one in front marked, and the
+    /// menus of the app in front, so the brain can go to a window or choose a menu item; the App line is the app
+    /// now in front.
+    func testTheComputerObservationNamesTheDisplayOfAWindowOutsideFocus() {
+        var window = page([])
+        window.windows = [BrainWindow(id: 4, app: "Notes", title: "Draft", current: true, monitorIndex: 1),
+                          BrainWindow(id: 8, app: "Browser", title: "Test video", current: false, monitorIndex: 2)]
+        let state = BrainPrompt.state(goal: "Play the video", history: BrainHistory(), plan: BrainPlan(), tabs: [],
+                                      page: window, previous: nil, readState: [], step: 1, maxSteps: 40,
+                                      today: "2026-11-29", place: .computer(app: "Notes"))
+
+        XCTAssertTrue(state.contains("[4] Notes - Draft (in front) (monitor 1)"))
+        XCTAssertTrue(state.contains("[8] Browser - Test video (monitor 2)"))
+    }
+
+    func testTheScreensStepStateListsTheOpenWindowsAndTheMenus() {
+        var player = page([element(1, "button", "Pause")], text: "Episode 9", url: "app:company.thebrowser.Browser")
+        player.menus = ["File", "Edit", "View", "Tabs"]
+        player.windows = [BrainWindow(id: 1, app: "Arc", title: "Episode 9", current: true),
+                          BrainWindow(id: 2, app: "Notes", title: "Groceries", current: false)]
+        let state = BrainPrompt.state(goal: "pause", history: BrainHistory(), plan: BrainPlan(), tabs: [],
+                                      page: player, previous: nil, readState: [], step: 1, maxSteps: 30,
+                                      today: "2026-11-28", place: .window(app: "Notes"))
+        XCTAssertTrue(state.contains("<window_state>\nApp: Arc\n"))
+        XCTAssertTrue(state.contains("Open windows:\n[1] Arc - Episode 9 (in front)\n[2] Notes - Groceries\n"))
+        XCTAssertTrue(state.contains("Menus of Arc: File, Edit, View, Tabs\n"))
     }
 
     /// The one tool: AgentOutput, whose action items each name exactly one of the offered actions.
@@ -207,4 +300,22 @@ final class BrainPromptTests: XCTestCase {
         XCTAssertTrue(kept.contains("Result: The user said no\n"))
         XCTAssertTrue(kept.hasSuffix("</step_40>"), String(kept.suffix(120)))
     }
+}
+
+/// ITER-084 review — the browser's instruction pinned by its bytes, not by the function that returns it.
+final class BrainPromptWebPinTests: XCTestCase {
+    func testTheBrowsersInstructionIsPinnedByItsBytes() {
+        let bytes = Data(BrainPrompt.system(maxActions: 5, place: .web).utf8)
+        let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        XCTAssertEqual(digest, BrainPromptWebPinTests.pinned)
+    }
+
+    func testTheWebActionSchemaIsPinnedByItsBytes() throws {
+        let bytes = Data(try BrainPrompt.tool.encoded().utf8)
+        let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        XCTAssertEqual(digest, "594d13894fe480f61c569f3ecd5b203a7972b7d1a40d12a16195fcdccd36af6f")
+    }
+
+    /// The SHA-256 of `BrainPrompt.system(maxActions: 5)` as released in 1.4.5 (40bb32b).
+    static let pinned = "eef45c552598e2c6310aee0e6b83e6b50c7b785bb2be886ea555d8590e5e6cbb"
 }

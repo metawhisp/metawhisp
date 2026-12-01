@@ -22,13 +22,23 @@ enum BrainAction: Equatable, Sendable {
     case extract(query: String, startFromChar: Int)
     case recall(question: String)
     case done(text: String, success: Bool, table: BrainTable? = nil)
+    /// ITER-089 — the screen's own: an app by its name, opened or brought forward; a window by its number in the
+    /// open windows the step lists; a menu item by its path from the menu bar ("Playback > Next").
+    case openApp(name: String)
+    case inspectWindow(window: Int)
+    case playVideo(button: Int, timeline: Int)
+    case playVisibleVideo(label: String?)
+    case clarifyPlayback(text: String, windows: [Int], regions: [String])
+    case focusWindow(window: Int)
+    case menu(path: String)
+    case pressKey(String)
     /// An item that names no offered action, names two, or lacks what its action needs: by the names it held.
     case notUnderstood(String)
 
     /// It always leaves the page it was asked on: the actions after it in the step are skipped.
     var changesPage: Bool {
         switch self {
-        case .navigate, .search, .goBack, .switchTab: true
+        case .navigate, .search, .goBack, .switchTab, .openApp, .focusWindow, .menu, .pressKey: true
         default: false
         }
     }
@@ -38,11 +48,14 @@ enum BrainAction: Equatable, Sendable {
     /// "type" or "name" with the parameters beside it, or no name at all and parameters that name one action alone —
     /// an index with a text is an input, an index alone a click. A name that is no action is never guessed from the
     /// parameters beside it.
-    init(item: [String: Any]) {
+    init(item: [String: Any], clearByDefault: Bool = true) {
         if item.count == 1, let (name, value) = item.first {
-            self = Self.read(name, value as? [String: Any] ?? [:]) ?? Self.readFlat(item) ?? .notUnderstood(name)
+            self = Self.read(name, value as? [String: Any] ?? [:], clearByDefault: clearByDefault)
+                ?? Self.readFlat(item, clearByDefault: clearByDefault) ?? .notUnderstood(name)
         } else {
-            self = Self.readNamed(item) ?? Self.readFlat(item) ?? .notUnderstood(item.keys.sorted().joined(separator: ", "))
+            self = Self.readNamed(item, clearByDefault: clearByDefault)
+                ?? Self.readFlat(item, clearByDefault: clearByDefault)
+                ?? .notUnderstood(item.keys.sorted().joined(separator: ", "))
         }
     }
 
@@ -51,25 +64,31 @@ enum BrainAction: Equatable, Sendable {
                                      "go_back", "switch", "close", "wait", "find_text", "search_page", "find_elements",
                                      "extract", "recall", "done"]
 
+    /// ITER-089 — the names only the screen offers; the web's set above stays the browser's.
+    static let screenNames: Set<String> = ["open_app", "focus_window", "menu"]
+
     /// An item that names one action with its parameters under it and strays beside it — "query" repeated outside a
     /// "search" — is that action; one that names two is not understood.
-    private static func readNamed(_ item: [String: Any]) -> BrainAction? {
-        let named = item.filter { names.contains($0.key) }
+    private static func readNamed(_ item: [String: Any], clearByDefault: Bool) -> BrainAction? {
+        let named = item.filter { names.contains($0.key) || screenNames.contains($0.key)
+            || $0.key == "press_key" || $0.key == "inspect_window" || $0.key == "play_video" || $0.key == "play_visible_video" || $0.key == "clarify_playback" }
         guard named.count == 1, let (name, value) = named.first, let parameters = value as? [String: Any] else { return nil }
-        return read(name, parameters)
+        return read(name, parameters, clearByDefault: clearByDefault)
     }
 
     private static let nameKeys = ["action", "type", "name"]
 
-    private static func readFlat(_ item: [String: Any]) -> BrainAction? {
+    private static func readFlat(_ item: [String: Any], clearByDefault: Bool) -> BrainAction? {
         var parameters = item
         for key in nameKeys { parameters[key] = nil }
-        if let name = nameKeys.lazy.compactMap({ string(item[$0]) }).first { return read(name, parameters) }
+        if let name = nameKeys.lazy.compactMap({ string(item[$0]) }).first {
+            return read(name, parameters, clearByDefault: clearByDefault)
+        }
         guard parameters["index"] != nil, Set(parameters.keys).isSubset(of: ["index", "text", "clear"]) else { return nil }
-        return read(parameters.count == 1 ? "click" : "input", parameters)
+        return read(parameters.count == 1 ? "click" : "input", parameters, clearByDefault: clearByDefault)
     }
 
-    private static func read(_ name: String, _ p: [String: Any]) -> BrainAction? {
+    private static func read(_ name: String, _ p: [String: Any], clearByDefault: Bool) -> BrainAction? {
         switch name {
         case "navigate": return string(p["url"]).map { .navigate(url: $0, newTab: bool(p["new_tab"]) ?? false) }
         case "search":
@@ -78,7 +97,7 @@ enum BrainAction: Equatable, Sendable {
         case "click": return int(p["index"]).map { .click(index: $0) }
         case "input":
             guard let index = int(p["index"]), let text = string(p["text"]) else { return nil }
-            return .input(index: index, text: text, clear: bool(p["clear"]) ?? true)
+            return .input(index: index, text: text, clear: bool(p["clear"]) ?? clearByDefault)
         case "select_dropdown":
             guard let index = int(p["index"]), let text = string(p["text"]) else { return nil }
             return .selectDropdown(index: index, text: text)
@@ -104,6 +123,30 @@ enum BrainAction: Equatable, Sendable {
         case "recall": return string(p["question"]).map { .recall(question: $0) }
         case "done":
             return string(p["text"]).map { .done(text: $0, success: bool(p["success"]) ?? true, table: table(p)) }
+        case "open_app": return string(p["name"]).map { .openApp(name: $0) }
+        case "inspect_window": return int(p["window"]).map { .inspectWindow(window: $0) }
+        case "play_video":
+            guard let button = int(p["button"]), let timeline = int(p["timeline"]) else { return nil }
+            return .playVideo(button: button, timeline: timeline)
+        case "play_visible_video":
+            guard p.keys.allSatisfy({ $0 == "label" }) else { return nil }
+            guard let raw = p["label"] else { return .playVisibleVideo(label: nil) }
+            guard let label = string(raw)?.trimmingCharacters(in: .whitespacesAndNewlines), (1...80).contains(label.count)
+            else { return nil }
+            return .playVisibleVideo(label: label)
+        case "clarify_playback":
+            guard let text = string(p["text"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  (1...300).contains(text.count) else { return nil }
+            guard let rawWindows = (p["windows"] ?? []) as? [Any],
+                  let regions = (p["regions"] ?? []) as? [String],
+                  (2...8).contains(rawWindows.count + regions.count), rawWindows.isEmpty || regions.isEmpty
+            else { return nil }
+            let windows = rawWindows.compactMap(int)
+            guard windows.count == rawWindows.count else { return nil }
+            return .clarifyPlayback(text: text, windows: windows, regions: regions)
+        case "focus_window": return int(p["window"]).map { .focusWindow(window: $0) }
+        case "menu": return string(p["path"]).map { .menu(path: $0) }
+        case "press_key": return string(p["keys"]).map { .pressKey($0) }
         default: return nil
         }
     }
@@ -164,7 +207,7 @@ struct BrainTurn: Equatable, Sendable {
     var actions: [BrainAction]
 
     /// Read from the AgentOutput call's arguments; nil when they are not an object with a non-empty action list.
-    init?(arguments: String) {
+    init?(arguments: String, clearByDefault: Bool = true) {
         guard let data = arguments.data(using: .utf8),
               let fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
         var list = fields["action"] as? [Any]
@@ -178,6 +221,6 @@ struct BrainTurn: Equatable, Sendable {
         nextGoal = fields["next_goal"] as? String ?? ""
         currentPlanItem = (fields["current_plan_item"] as? NSNumber)?.intValue
         planUpdate = (fields["plan_update"] as? [Any])?.compactMap { $0 as? String }
-        actions = items.map { BrainAction(item: $0 as? [String: Any] ?? [:]) }
+        actions = items.map { BrainAction(item: $0 as? [String: Any] ?? [:], clearByDefault: clearByDefault) }
     }
 }

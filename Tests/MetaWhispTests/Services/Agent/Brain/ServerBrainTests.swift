@@ -81,7 +81,7 @@ final class ServerBrainTests: XCTestCase {
     /// the models directly, never met the route). With METAWHISP_DUMP_BRAIN_BODY set, the exact body of a step is
     /// written there, for the worker's own check in node.
     func testTheBrainsToolHoldsOnlyTheSchemaTheServerTakes() throws {
-        for tool in [BrainPrompt.tool, BrainPrompt.tableTool] {
+        for tool in [BrainPrompt.tool, BrainPrompt.tableTool, BrainPrompt.windowTool] {
             let parameters = try XCTUnwrap(tool["function"]?["parameters"])
             XCTAssertEqual(refusedByTheRoute(parameters, at: "parameters"), [])
         }

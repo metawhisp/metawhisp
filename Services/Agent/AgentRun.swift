@@ -44,6 +44,12 @@ final class AgentRun: ErrandRunner {
         /// The model that decides every step itself (owner decision of 2026-10-19): with one, the errand is the
         /// brain's — no plan, no sub-goals, no step of Jev's; the rails, the eyes and the hands stay the run's own.
         var brain: (any Brain)? = nil
+        /// Where the brain works (ITER-084): the errand's own tab, or the window the user is looking at.
+        var place: ErrandPlace = .web
+        /// The eyes and hands on the user's window; the app's unless a test gives its own.
+        var windowDriver: (any WindowDriver)? = nil
+        /// The user's own words of the request — not MetaChat's goal — that alone say what the errand may commit.
+        var userWords: String = ""
     }
 
     /// The header of an answer errand's Sheet (ITER-076 stage 6, № 169): each
@@ -143,6 +149,7 @@ final class AgentRun: ErrandRunner {
     static let checkPoll: Duration = .milliseconds(500)
 
     private let goal: String
+    private var playbackChoices: [PlaybackChoice]?
     private let planner: any ErrandPlanner
     private let parts: Collaborators
     private(set) var record: ErrandRecord
@@ -409,6 +416,8 @@ final class AgentRun: ErrandRunner {
                                       waitForUser: setup.waitForUser, output: setup.output,
                                       switchedOff: setup.switchedOff, facts: facts)
             parts.brain = brain()
+            parts.place = setup.place
+            parts.userWords = setup.userWords
             return AgentRun(goal: setup.goal, planner: TextPlanner(client: ProLLMClient()), errandID: setup.id,
                             collaborators: parts, startPage: setup.start ?? startPage)
         }
@@ -489,13 +498,24 @@ final class AgentRun: ErrandRunner {
         return ErrandOutcome(ending: final, answer: record.answer, sources: record.sources, sheet: record.sheet,
                              rows: record.rows.count, failure: record.failure,
                              retryAt: final == .dailyLimit || final == .unavailable ? retryAt : nil,
-                             sheetFailure: final == .stopped ? nil : sheetFailure, form: record.form)
+                             sheetFailure: final == .stopped ? nil : sheetFailure, form: record.form,
+                             playbackChoices: final == .notFinished ? playbackChoices : nil)
     }
 
     /// The errand in its own task — the plan and the Sheet included — which
     /// Stop cancels.
     private func errand() async -> ErrandRecord.Ending {
-        if let brain = parts.brain { return await brainErrand(brain) }
+        if case .computer(let target) = parts.place {
+            guard let brain = parts.brain else {
+                record.told = "The computer agent's service is unavailable."
+                return .notFinished
+            }
+            return await windowErrand(brain, in: target, computer: true)
+        }
+        if let brain = parts.brain {
+            if case .window(let target) = parts.place { return await windowErrand(brain, in: target) }
+            return await brainErrand(brain)
+        }
         // The plan, written once from the user's words before any page is
         // read (ITER-074 §3.1), and paid for like any other call (§8) — on
         // record however it went (ITER-076 I-06a).
@@ -3819,6 +3839,9 @@ private final class ResumeOnce<T> {
 /// switch.
 private struct BrainEnded: Error {}
 
+/// The same, with the ending the call met.
+private struct BrainEndedAt: Error { let ending: ErrandRecord.Ending }
+
 extension AgentRun {
     /// The errand decided step by step by one model (`BrainLoop`): no plan, no sub-goals, no step of Jev's. It
     /// opens where the goal names a site, or the start page, and works in that one tab; every action the brain asks
@@ -3864,6 +3887,20 @@ extension AgentRun {
                                             empty: "")
         }
         return ending
+    }
+
+    /// One of the brain's calls, paid for and kept on record as every model call of the errand is; an end met in it
+    /// (no Pro, the day's limit, the service down) is thrown with its ending.
+    fileprivate func paidThink(_ brain: any Brain, _ messages: [CDPValue], tools: [CDPValue]) async throws
+        -> ProLLMClient.Outcome {
+        let request = ProLLMClient.Request(purpose: .subgoal, messages: messages, tools: tools.isEmpty ? nil : tools)
+        switch try await askModel(.subgoal, worstCaseUSD: ErrandModel.worstCaseUSD(of: request), within: Self.brainDeadline,
+                                  usage: { (answer: ProLLMClient.Answer) in answer.usage },
+                                  { try await brain.think(messages, tools: tools).answer() }) {
+        case .answered(let answer): return .answered(answer)
+        case .missed: return .invalid
+        case .ended(let ending): throw BrainEndedAt(ending: ending)
+        }
     }
 
     /// The brain's loop, its answer kept as the errand's — with the pages it names that the errand saw as its
@@ -4356,16 +4393,10 @@ extension AgentRun {
         }
 
         func think(_ messages: [CDPValue], tools: [CDPValue]) async throws -> ProLLMClient.Outcome {
-            let request = ProLLMClient.Request(purpose: .subgoal, messages: messages, tools: tools.isEmpty ? nil : tools)
-            let brain = brain
-            switch try await run.askModel(.subgoal, worstCaseUSD: ErrandModel.worstCaseUSD(of: request),
-                                          within: AgentRun.brainDeadline,
-                                          usage: { (answer: ProLLMClient.Answer) in answer.usage },
-                                          { try await brain.think(messages, tools: tools).answer() }) {
-            case .answered(let answer): return .answered(answer)
-            case .missed: return .invalid
-            case .ended(let ending):
-                ended = ending
+            do {
+                return try await run.paidThink(brain, messages, tools: tools)
+            } catch let end as BrainEndedAt {
+                ended = end.ending
                 throw BrainEnded()
             }
         }
@@ -4448,5 +4479,927 @@ extension AgentRun {
             let report = try await run.parts.bridge.run(ObserverScript.blocksSource(limit: AgentRun.brainReadLimit), in: tab)
             return ErrandModel.Capture.decode(report)?.blocks.map(\.text).joined(separator: "\n") ?? ""
         }
+    }
+}
+
+// MARK: - The window the user is looking at (ITER-084)
+
+/// The user left the window the errand works in, or it is gone: the errand ends there, having said so.
+private struct WindowLeft: Error { let why: String }
+
+extension AgentRun {
+    /// What the user's own words allow (ITER-084): a send — Enter in a field, a press that commits — and their
+    /// details beyond their name and email. Read once, from the user's words alone: never from the window, never
+    /// from MetaChat's goal. No usable answer allows neither.
+    struct WindowAuthority: Equatable {
+        var send = false
+        var details = false
+
+        static let instruction = """
+            You read one request a person gave their assistant about the window they are looking at on their computer. \
+            Answer with JSON only: {"send": true|false, "details": true|false}.
+            send: true only when the request itself asks to send, submit, post, publish, delete, buy or otherwise \
+            commit something ("reply and send it", "send this", "post it", "delete the draft"). Asking to write, draft, \
+            answer, reply, fill in or prepare a text, without asking to send it, is false.
+            details: true only when the request asks to fill in or write something with the person's own details \
+            beyond their name and email (phone, address, company, date of birth, account numbers).
+            """
+
+        static func read(_ text: String) -> WindowAuthority {
+            guard let open = text.firstIndex(of: "{"), let close = text.lastIndex(of: "}"), open < close,
+                  let object = try? JSONSerialization.jsonObject(with: Data(text[open...close].utf8)) as? [String: Any]
+            else { return WindowAuthority() }
+            return WindowAuthority(send: object["send"] as? Bool == true, details: object["details"] as? Bool == true)
+        }
+    }
+
+    /// The errand in the window the user is looking at: no browser is asked for anything. What the user's words
+    /// allow is read first; then the brain decides every step in that window, through the window's rails.
+    fileprivate func windowErrand(_ brain: any Brain, in target: WindowTarget?,
+                                  computer: Bool = false) async -> ErrandRecord.Ending {
+        tell(.working(title: goal, done: 0, wanted: nil))
+        let driver = parts.windowDriver ?? AXWindowDriver()
+        if computer, !driver.accessibilityTrusted {
+            record.told = WindowTarget.accessibilitySettingsMessage
+            return .notFinished
+        }
+        guard let target else {
+            record.told = "I could not identify the app in front. Ask again from the app you want to use."
+            return .notFinished
+        }
+        if computer, !WindowInventory.mayList(bundleID: target.bundleID) {
+            record.told = "This app is protected, so its controls are left to you."
+            return .notFinished
+        }
+        // The start window is bound to the request; a different window must not silently take its place.
+        guard target.window != nil || (computer && target.menuOnly) else {
+            record.told = "I could not tell which window of \(target.app) you are in, so I did nothing. Ask again there."
+            return .notFinished
+        }
+        if computer, target.document == nil {
+            record.told = "I could not verify the page in \(target.app), so I did nothing. Ask again there."
+            return .notFinished
+        }
+        var authority = WindowAuthority()
+        if !computer {
+            do {
+                try checkpoint()
+                let words = parts.userWords.isEmpty ? goal : parts.userWords
+                let asked = try await paidThink(brain, [["role": "system", "content": .string(WindowAuthority.instruction)],
+                                                         ["role": "user", "content": .string(words)]], tools: [])
+                if case .answered(let answer) = asked { authority = WindowAuthority.read(answer.text) }
+            } catch let end as BrainEndedAt {
+                return end.ending
+            } catch is CeilingReached {
+                return .ceiling
+            } catch {
+                return stopping ? .stopped : .stuck
+            }
+        }
+        parts.log("[Agent] window errand: may send \(authority.send), details \(authority.details), visible playback \(target.visiblePlayback)")
+        let side = WindowSide(run: self, target: target, driver: driver, brain: brain, authority: authority, computer: computer)
+        let facts = parts.facts
+        let loop = BrainLoop(goal: goal, brain: side, hands: side, recall: { _ in
+            authority.details ? facts().details.map(\.text) : Self.nameAndEmail(facts())
+        }, settings: BrainLoop.Settings(maxSteps: limits.steps,
+                                                       requirePlaybackProof: target.visiblePlayback || target.playbackChoice != nil),
+                             log: { [parts] in parts.log($0) },
+                             kept: { [weak self] memory in self?.record.told = memory },
+                             place: computer ? .computer(app: target.app) : .window(app: target.app))
+        do {
+            let outcome = try await loop.run()
+            record.told = outcome.answer
+            playbackChoices = outcome.playbackChoices
+            if let ended = side.ended { return ended }
+            switch outcome.ending {
+            case .done: return .done
+            case .notDone, .handedOver: return .notFinished
+            case .error: return .stuck
+            }
+        } catch let left as WindowLeft {
+            record.told = left.why
+            return .notFinished
+        } catch is BrainEnded {
+            return side.ended ?? .stopped
+        } catch is CeilingReached {
+            return .ceiling
+        } catch {
+            return stopping ? .stopped : .stuck
+        }
+    }
+
+    /// The user's name — the Mac's own account name — and the e-mail addresses their details hold: what a reply is
+    /// signed with when the user did not ask to fill anything with their details.
+    static func nameAndEmail(_ facts: FormFacts) -> [String] {
+        let name = NSFullUserName().trimmingCharacters(in: .whitespaces)
+        return (name.isEmpty ? [] : ["The user's name: \(name)"]) + facts.emails.map { "The user's email: \($0.text)" }
+    }
+
+    /// The brain's eyes and hands in the user's window, through the window's rails: the window must still be the
+    /// target's and the user still in it; a text is typed as a transaction; what commits is done only when the user's
+    /// own words asked to send; a secret field is never typed into.
+    final class WindowSide: Brain, BrainHands {
+        private unowned let run: AgentRun
+        private(set) var target: WindowTarget
+        private let computer: Bool
+        private let playbackChoice: PlaybackChoice?
+        private let visiblePlayback: Bool
+        private var mayBringBackStart = true
+        private var verifiedFocusAt: TimeInterval?
+        private var attemptedFocusRecovery = false
+        private let driver: any WindowDriver
+        private let brain: any Brain
+        private let authority: WindowAuthority
+        fileprivate(set) var ended: ErrandRecord.Ending?
+        private var last: WindowLook?
+        private var previewedWindows: [Int: WindowDestination] = [:]
+        private var activeWindowPreview: WindowPreview?
+        private var attemptedPlayers: [UserWindowRef] = []
+        private var verifiedPlayer: (surface: WindowSurface, button: WindowHandle, timeline: WindowHandle,
+                                     sample: WindowPlaybackSample, buttonLabel: String, timelineLabel: String, region: String?,
+                                     sharedRegion: UserWindowRef?)?
+        /// Return stays bound to the exact field and value read back after our verified typing.
+        private var typedField: (element: ObservedElement, handle: WindowHandle, surface: WindowSurface,
+                                 planned: String, verified: String)?
+        /// The errand acted since the window was last read: what changed in it is the errand's own doing.
+        private var acted = false
+        /// The window the errand works in — the user's, or one its own act opened (a reply in its own window) — and
+        /// its document as last seen.
+        private var window: UserWindowRef?
+        private var document: String?
+        /// The app's windows at the last look: a window focused after the errand's own act that is not among them
+        /// is one the act opened; one that is, the user went to.
+        private var knownWindows: [UserWindowRef] = []
+
+        init(run: AgentRun, target: WindowTarget, driver: any WindowDriver, brain: any Brain,
+             authority: WindowAuthority, computer: Bool = false) {
+            self.run = run
+            self.target = target
+            self.computer = computer
+            self.driver = driver
+            self.brain = brain
+            self.authority = authority
+            playbackChoice = target.playbackChoice
+            visiblePlayback = target.visiblePlayback
+            window = target.window
+            document = target.document
+        }
+
+        func think(_ messages: [CDPValue], tools: [CDPValue]) async throws -> ProLLMClient.Outcome {
+            do {
+                return try await run.paidThink(brain, messages, tools: tools)
+            } catch let end as BrainEndedAt {
+                ended = end.ending
+                throw BrainEnded()
+            }
+        }
+
+        func checkpoint() throws {
+            try run.checkpoint(countingSteps: true)
+            run.budget.countStep()
+            run.stepsAsked += 1
+        }
+
+        /// The window, read now. The user in another app — not this one, not MetaWhisp, from which they may have asked
+        /// — in another window of it, or a page the user changed (not the errand) ends the errand: it never acts
+        /// where the user did not ask.
+        func look() async throws -> (page: ObservedPage, tabs: [BrainTab]) {
+            var latest: WindowLook?
+            for attempt in 0..<3 {
+                try await stillThere()
+                latest = await driver.look(target, window: window)
+                if let page = latest?.page, !page.elements.isEmpty || !page.text.isEmpty || !page.menus.isEmpty { break }
+                if attempt < 2 { try await Task.sleep(for: .milliseconds(100)) }
+            }
+            guard let look = latest else {
+                throw WindowLeft(why: "\(target.app) shows no window any more, so I stopped.")
+            }
+            if let expected = document, !acted {
+                let matches = expected.isEmpty && computer
+                    ? !look.hasWebArea && look.page.url.hasPrefix("app:") && look.page.title.isEmpty
+                    : expected == look.page.url || expected == look.page.title
+                guard matches else {
+                    throw WindowLeft(why: "The page in \(target.app) changed, so I stopped. Ask again where you want it done.")
+                }
+            }
+            var page = look.page
+            page.windowObservation = WindowObservation(surface: WindowSurface(pid: target.pid, launched: target.launched,
+                                                                                window: window, app: target.app,
+                                                                                menuOnly: target.menuOnly))
+            last = WindowLook(page: page, handles: look.handles, fullText: look.fullText,
+                              desktopWindows: look.desktopWindows, hasWebArea: look.hasWebArea)
+            document = page.url.hasPrefix("app:") ? page.title : page.url
+            knownWindows = target.menuOnly ? [] : await driver.windows(of: target)
+            acted = false
+            return (page, [])
+        }
+
+        /// Checked before every look and right before every act: no Stop; the app runs, the same one; the user in it
+        /// — or in MetaWhisp, from which they asked — and in the same window of it, unless the errand's own act
+        /// opened the one now focused.
+        private func stillThere() async throws {
+            try run.checkpoint()
+            guard driver.runs(target) else {
+                throw WindowLeft(why: "\(target.app) was closed, so I stopped.")
+            }
+            let checkedAt = ProcessInfo.processInfo.systemUptime
+            let front = driver.frontmost()
+            var recoveryInputSince: TimeInterval?
+            if front != target.pid {
+                let restored: Bool
+                if front == ProcessInfo.processInfo.processIdentifier, !computer || mayBringBackStart {
+                    restored = await driver.bringForward(target.pid)
+                } else {
+                    recoveryInputSince = try await recoverComputerFocus(from: front)
+                    restored = recoveryInputSince != nil
+                }
+                guard restored else {
+                    let why = computer ? "Focus left \(target.app), so I stopped. Ask again there."
+                        : "You switched away from \(target.app), so I stopped. Ask again there."
+                    throw WindowLeft(why: why)
+                }
+            }
+            mayBringBackStart = false
+            if target.menuOnly {
+                guard computer, driver.frontmost() == target.pid, await driver.menuOnlyAvailable(target),
+                      driver.frontmost() == target.pid else {
+                    throw WindowLeft(why: "I could not confirm the app's menu-only state, so I stopped.")
+                }
+                return
+            }
+            guard let expected = window else { return }
+            let focused = await currentFocus(in: target)
+            if focused != expected {
+                if computer, focused == nil {
+                    throw WindowLeft(why: "I could not confirm the active window, so I stopped. Ask again when it is ready.")
+                }
+                // A window that opened is never taken for the errand's own (review: a window the user opened looks
+                // the same): the errand ends there, and says where to ask again.
+                guard let focused, !knownWindows.contains(focused) else {
+                    throw WindowLeft(why: "You switched to another window of \(target.app), so I stopped. Ask again there.")
+                }
+                throw WindowLeft(why: "\(target.app) opened a new window, so I stopped. Ask again in that window.")
+            }
+            // The page within the window, right before an act, against what it was after the errand's own last act:
+            // changed by the user, it ends.
+            if let preview = activeWindowPreview {
+                guard await driver.matchesPreview(preview) else {
+                    throw WindowLeft(why: "I could not confirm the page I inspected, so I stopped.")
+                }
+            } else if let expected = document, let now = await driver.document(of: window, in: target), now != expected,
+               now != last?.page.title {
+                throw WindowLeft(why: "The page in \(target.app) changed, so I stopped. Ask again where you want it done.")
+            }
+            if let recoveryInputSince {
+                guard let document, await driver.document(of: window, in: target) == document,
+                      driver.runs(target), driver.frontmost() == target.pid,
+                      !driver.userInteracted(since: recoveryInputSince) else {
+                    throw WindowLeft(why: "I could not safely restore focus to \(target.app), so I stopped.")
+                }
+                try run.checkpoint()
+            }
+            if computer, driver.frontmost() == target.pid { verifiedFocusAt = checkedAt }
+        }
+
+        // Retry a focus loss without user input once, on the previously verified window and document.
+        private func recoverComputerFocus(from front: pid_t?) async throws -> TimeInterval? {
+            guard computer, let front, !attemptedFocusRecovery, let verifiedFocusAt, let window, let document,
+                  !driver.userInteracted(since: verifiedFocusAt),
+                  await driver.document(of: window, in: target) == document,
+                  driver.runs(target), driver.frontmost() == front,
+                  !driver.userInteracted(since: verifiedFocusAt) else { return nil }
+            try run.checkpoint()
+            attemptedFocusRecovery = true
+            return await driver.bringForward(target.pid) ? verifiedFocusAt : nil
+        }
+
+        private func currentFocus(in target: WindowTarget) async -> UserWindowRef? {
+            if computer { return await driver.focusedComputerSurface(of: target) }
+            return await driver.focusedWindow(of: target)
+        }
+
+        /// After an act of the errand's own: what the window's page is now is the errand's doing.
+        private func actedNow() async {
+            acted = true
+            if let now = await driver.document(of: window, in: target) { document = now }
+        }
+
+        func address() async -> String? {
+            await driver.document(of: window, in: target) ?? last?.page.url
+        }
+
+        private static let staleLook = BrainActed(kind: .notDone, note: "the window observation expired; look again.")
+        private static let changedControl = BrainActed(kind: .notDone, note: "that control changed; look again.")
+
+        private func isCurrent(_ page: ObservedPage) -> Bool {
+            guard let observation = page.windowObservation else { return false }
+            return observation == last?.page.windowObservation
+        }
+
+        private static let differentPlayer = BrainActed(kind: .notDone, note: "the chosen player could not be confirmed.")
+
+        func act(_ action: AgentAction, on page: ObservedPage) async throws -> BrainActed {
+            guard playbackChoice == nil else { return Self.differentPlayer }
+            return try await act(action, on: page, beforePress: nil)
+        }
+
+        private func act(_ action: AgentAction, on page: ObservedPage,
+                         visual: (controls: WindowVisualControls, startedAt: TimeInterval)? = nil,
+                         beforePress: (() async throws -> Bool)?) async throws -> BrainActed {
+            try await stillThere()
+            guard isCurrent(page) else { return Self.staleLook }
+            guard !target.menuOnly else { return BrainActed(kind: .notDone, note: "this app currently exposes only menus.") }
+            if action.operation == .type { typedField = nil }
+            guard let element = action.target, let handle = last?.handles[element.index],
+                  last?.page.elements.contains(element) == true else {
+                return BrainActed(kind: .notDone, note: "that control is not in the window now; look again.")
+            }
+            guard element.role != "slider", element.role != "timer", element.role != "action" || beforePress != nil else {
+                return BrainActed(kind: .notDone, note: "use the playback action with this control and its own timeline.")
+            }
+            guard await driver.matchesIdentity(handle) else { return Self.changedControl }
+            switch action.operation {
+            case .type:
+                guard !element.touchesSecret else {
+                    return BrainActed(kind: .notDone, note: "a secret field is never typed into: it is the user's part.")
+                }
+                try await stillThere()
+                guard isCurrent(page) else { return Self.staleLook }
+                let planned = action.payload ?? ""
+                switch await WindowTyping.type(planned, shownValue: element.value ?? "", into: handle, hands: driver) {
+                case .typed(let verified):
+                    if authority.send, let surface = page.windowObservation?.surface {
+                        typedField = (element, handle, surface, planned, verified)
+                    }
+                    await actedNow()
+                    return BrainActed(kind: .done)
+                case .changedSinceRead:
+                    // Someone is typing in that field — the user: the errand stops, nothing written over them.
+                    return BrainActed(kind: .ended, note: "The field changed while I was about to type — you may be "
+                                      + "typing there — so I stopped and wrote nothing.")
+                case .unseen:
+                    return BrainActed(kind: .notDone, note: "the field holds more than you were shown, so it was not "
+                                      + "replaced: add to it with clear=false.")
+                case .refused: return BrainActed(kind: .notDone, note: "the field did not take the text.")
+                case .unreadable: return BrainActed(kind: .notDone, note: "the field's text cannot be read, so nothing was typed.")
+                case .unverified:
+                    return BrainActed(kind: .ended, note: "I typed into the field, but it does not read back as written: "
+                                      + "check it before sending.")
+                }
+            case .click, .open:
+                var irreversible: Double?
+                let name = visual?.controls.player.label ?? element.name
+                if !authority.send, !name.trimmingCharacters(in: .whitespaces).isEmpty {
+                    var named = element
+                    if visual != nil {
+                        named.name = name
+                        named.text = name
+                    }
+                    let assessed = AgentAction(operation: action.operation, target: named, destination: action.destination,
+                                               payload: action.payload, isPlannedSearch: action.isPlannedSearch)
+                    // Asked as every risk of the errand is: paid, on record, and ending the errand when the service does.
+                    let engine = run.parts.engine, goal = run.goal
+                    let summary = PageSummary(url: page.url, title: page.title, text: String(page.text.prefix(2_000)))
+                    switch try await run.askEngine(usage: { $0.usage }, {
+                        try await engine.risk(of: assessed, on: summary, goal: goal)
+                    }) {
+                    case .ended(let ending):
+                        ended = ending
+                        return BrainActed(kind: .ended, note: "The agent's service ended the errand.")
+                    case .missed: irreversible = nil
+                    case .answered(let answer): irreversible = answer.irreversible
+                    }
+                }
+                guard WindowRails.press(named: name, irreversible: irreversible, mayCommit: authority.send) == .act
+                else {
+                    return BrainActed(kind: .notDone, note: "this would send or commit, and the user did not ask to send: "
+                                      + "it is left to the user. Stop here and call done, saying it is ready for them.")
+                }
+                // The risk's answer took time: the user may have left meanwhile.
+                try await stillThere()
+                guard isCurrent(page) else { return Self.staleLook }
+                let started = visual?.startedAt ?? ProcessInfo.processInfo.systemUptime
+                var origin = pressOrigin(on: page, startedAt: started)
+                if let visual {
+                    let selected = visual.controls
+                    guard var observed = origin,
+                          let fresh = await visualControls(on: page, startedAt: started, webArea: selected.webArea,
+                                                           find: .named(selected.player.label)),
+                          fresh.matches(selected),
+                          fresh.player.reading.position == selected.player.reading.position else { return Self.changedControl }
+                    observed.visualWebArea = fresh.webArea
+                    observed.visualPoint = CGPoint(x: fresh.player.control.midX, y: fresh.player.control.midY)
+                    origin = observed
+                }
+                if let beforePress, try await !beforePress() { return Self.changedControl }
+                guard await driver.matchesIdentity(handle) else { return Self.changedControl }
+                let result = await driver.press(handle, of: target.pid, following: origin)
+                if computer { try run.checkpoint() }
+                switch result {
+                case .pressed(let transition, let direct):
+                    if computer {
+                        try checkAfterPress(startedAt: started, direct: direct)
+                        if let transition {
+                            guard direct, transition.pid == target.pid, transition.launched == target.launched,
+                                  transition.document != nil else {
+                                throw WindowLeft(why: "I could not verify where the press landed, so I stopped.")
+                            }
+                            let result = try await adopt(transition, startedAt: started, operation: "following the press")
+                            guard result.kind == .done else {
+                                throw WindowLeft(why: "I could not verify where the press landed, so I stopped.")
+                            }
+                            return BrainActed(kind: .done, changedSurface: true)
+                        }
+                    }
+                    await actedNow()
+                    return BrainActed(kind: .done)
+                case .notPressed(let why):
+                    if computer, driver.userInteracted(since: started) {
+                        throw WindowLeft(why: "I stopped because you used the keyboard or mouse before the press.")
+                    }
+                    return BrainActed(kind: .notDone, note: "the control was not pressed: \(why)")
+                case .unconfirmedAfterPress:
+                    try checkAfterPress(startedAt: started, direct: true)
+                    guard beforePress != nil else {
+                        throw WindowLeft(why: "I could not verify where the press landed, so I stopped.")
+                    }
+                    // Play may have reached the player. Check the same window and let its clock verify the effect.
+                    try await Task.sleep(for: .milliseconds(120))
+                    try checkAfterPress(startedAt: started, direct: true)
+                    try await stillThere()
+                    return BrainActed(kind: .done)
+                }
+            case .select:
+                return BrainActed(kind: .notDone, note: "choose by clicking: click the list, then the option.")
+            default:
+                return BrainActed(kind: .notDone, note: "not available in this window.")
+            }
+        }
+
+        private func checkAfterPress(startedAt: TimeInterval, direct: Bool) throws {
+            if direct, driver.userInteracted(since: startedAt) {
+                throw WindowLeft(why: "I stopped because you used the keyboard or mouse during the press.")
+            }
+            if let front = driver.frontmost(), front != target.pid {
+                let app = driver.appName(of: front) ?? "another app"
+                throw WindowLeft(why: "Focus moved to \(app) after the press, so I stopped there.")
+            }
+        }
+
+        func inspectWindow(_ id: Int, on page: ObservedPage) async throws -> String? {
+            guard computer, isCurrent(page), let shown = page.windows.first(where: { $0.id == id && $0.onScreen }),
+                  var observed = last?.desktopWindows[id] else { return nil }
+            try await stillThere()
+            guard let preview = await driver.previewWindow(observed) else { return nil }
+            try await stillThere()
+            observed.preview = preview
+            previewedWindows[id] = observed
+            let monitor = shown.monitorIndex.map { " on monitor \($0)" } ?? ""
+            let labels = preview.labels.map { String(reflecting: $0) }.joined(separator: ", ")
+            return "Window \(id)\(monitor), title \(String(reflecting: preview.title.prefix(160))). "
+                 + (labels.isEmpty ? "No readable control labels." : "Control labels: \(labels)")
+        }
+
+        func playbackChoices(windows: [Int], regions: [String], on page: ObservedPage) async -> [PlaybackChoice] {
+            guard computer, isCurrent(page), Set(windows).count == windows.count,
+                  Set(regions).count == regions.count, windows.isEmpty || regions.isEmpty else { return [] }
+            if !windows.isEmpty {
+                return windows.compactMap { id in
+                    guard let shown = page.windows.first(where: { $0.id == id && $0.onScreen }),
+                          let inspected = previewedWindows[id], let preview = inspected.preview,
+                          !preview.labels.isEmpty, !preview.title.isEmpty,
+                          last?.desktopWindows[id]?.record == inspected.record else { return nil }
+                    return PlaybackChoice(title: String(preview.title.prefix(160)), monitor: shown.monitorIndex,
+                                          windowID: id, preview: preview)
+                }
+            }
+
+            guard !page.url.hasPrefix("app:"),
+                  let shown = page.windows.first(where: { $0.current && $0.onScreen }),
+                  let destination = last?.desktopWindows[shown.id],
+                  let preview = await driver.previewWindow(destination),
+                  preview.document == page.url, preview.window == window else { return [] }
+            return regions.compactMap { region in
+                let elements = page.elements.filter { $0.context == region }
+                guard let button = elements.first(where: { ["button", "action"].contains($0.role) }),
+                      let ref = last?.handles[button.index]?.playbackRegion,
+                      elements.allSatisfy({ last?.handles[$0.index]?.playbackRegion == ref }),
+                      elements.contains(where: { ["slider", "timer"].contains($0.role) })
+                else { return nil }
+                return PlaybackChoice(title: region, monitor: shown.monitorIndex, windowID: shown.id,
+                                      region: region, preview: preview, regionRef: ref)
+            }
+        }
+
+        private func isChosenWindow(_ page: ObservedPage) async -> Bool {
+            guard let choice = playbackChoice else {
+                return !visiblePlayback || (!page.url.hasPrefix("app:")
+                    && page.windows.contains(where: { $0.current && $0.onScreen }))
+            }
+            guard let preview = choice.preview, preview.window == window, preview.document == page.url,
+                  page.windows.contains(where: { $0.id == choice.windowID && $0.current && $0.onScreen
+                      && (choice.monitor == nil || $0.monitorIndex == choice.monitor) }) else { return false }
+            return await driver.matchesPreview(preview)
+        }
+
+        func screen(_ act: ScreenAct, on page: ObservedPage) async throws -> BrainActed {
+            guard computer else {
+                return BrainActed(kind: .notDone, note: "not available here.")
+            }
+            let started = ProcessInfo.processInfo.systemUptime
+            try await stillThere()
+            guard isCurrent(page) else { return Self.staleLook }
+            if playbackChoice != nil {
+                switch act {
+                case .playVideo, .playVisibleVideo, .focusWindow: break
+                default: return Self.differentPlayer
+                }
+            }
+            switch act {
+            case .playVideo(let button, let timeline):
+                guard await isChosenWindow(page) else { return Self.differentPlayer }
+                return try await playVideo(button: button, timeline: timeline, on: page)
+            case .playVisibleVideo(let label):
+                guard await isChosenWindow(page) else { return Self.differentPlayer }
+                verifiedPlayer = nil
+                guard !page.url.hasPrefix("app:") else {
+                    return BrainActed(kind: .notDone, note: "visual playback requires a browser page in the selected window.")
+                }
+                let unseen = BrainActed(kind: .notDone, note: "a single control with that label and its clock could not be "
+                                        + "confirmed in the selected window. Visual playback needs screen capture permission "
+                                        + "and Visual consent.")
+                guard let label else {
+                    // The brain reads the screen's own words in any language; the code knows none of them.
+                    guard case .labels(let listed)? = await visualSight(on: page, startedAt: started, find: .labels),
+                          !listed.isEmpty else { return unseen }
+                    let shown = listed.prefix(12).map {
+                        "\(String(reflecting: String($0.label.prefix(60)))) beside \(String(reflecting: String($0.clock.prefix(40))))"
+                    }
+                    return BrainActed(kind: .notDone, note: "nothing was pressed. Visible labels on the selected window's "
+                                      + "unnamed buttons: \(shown.joined(separator: "; ")). Call play_visible_video with the "
+                                      + "exact label of the requested player's Play control.")
+                }
+                guard let visual = await visualControls(on: page, startedAt: started, find: .named(label)) else { return unseen }
+                return try await playVideo(button: visual.button, timeline: visual.timeline, on: page, visual: (visual, started))
+            case .openApp(let name):
+                let opened = await driver.openApp(named: name, from: target, startedAt: started)
+                return try await adopt(opened, startedAt: started, operation: "opening the app")
+            case .focusWindow(let id):
+                guard var observed = last?.desktopWindows[id], let source = page.windowObservation?.surface else {
+                    return BrainActed(kind: .notDone, note: "choose an observed window from the current list.")
+                }
+                if let choice = playbackChoice {
+                    guard id == choice.windowID, let original = choice.preview,
+                          page.windows.contains(where: { $0.id == id && $0.onScreen
+                              && (choice.monitor == nil || $0.monitorIndex == choice.monitor) }),
+                          let fresh = await driver.previewWindow(observed), fresh.window == original.window,
+                          fresh.webArea == original.webArea, fresh.document == original.document
+                    else { return Self.differentPlayer }
+                    observed.preview = original
+                } else if let inspected = previewedWindows[id] {
+                    guard inspected.record == observed.record, inspected.target.launched == observed.target.launched,
+                          page.windows.contains(where: { $0.id == id && $0.onScreen }) else {
+                        throw WindowLeft(why: "The selected window changed after I inspected it, so I stopped.")
+                    }
+                    observed.preview = inspected.preview
+                }
+                if visiblePlayback, playbackChoice == nil {
+                    guard let shown = page.windows.first(where: { $0.id == id && $0.onScreen }) else {
+                        return BrainActed(kind: .notDone, note: "choose an on-screen browser window for playback.")
+                    }
+                    let preview: WindowPreview?
+                    if let inspected = observed.preview { preview = inspected }
+                    else { preview = await driver.previewWindow(observed) }
+                    guard let preview else {
+                        return BrainActed(kind: .notDone, note: "the selected window has no verified browser page.")
+                    }
+                    if shown.current, preview.window == window, preview.document == page.url {
+                        guard await driver.matchesPreview(preview) else { return Self.differentPlayer }
+                        try await stillThere()
+                        activeWindowPreview = preview
+                        return BrainActed(kind: .done)
+                    }
+                    observed.preview = preview
+                }
+                let focused = await driver.focusWindow(observed, from: source, startedAt: started)
+                if let preview = observed.preview {
+                    guard focused?.window == preview.window, focused?.document == preview.document,
+                          await driver.matchesPreview(preview) else {
+                        throw WindowLeft(why: "I could not confirm the page I inspected, so I stopped.")
+                    }
+                }
+                if let focused, focused.document == nil {
+                    throw WindowLeft(why: "I could not verify the selected window's page, so I stopped.")
+                }
+                let result = try await adopt(focused, startedAt: started, operation: "switching windows")
+                if result.kind == .done { activeWindowPreview = observed.preview }
+                return result
+            case .pressKey(let chord):
+                guard let key = WindowKeyStroke(chord) else {
+                    return BrainActed(kind: .notDone, note: "use one recognized key or chord.")
+                }
+                typedField = nil
+                if key.flags.contains(.maskCommand) {
+                    guard WindowKeyRails.permitsMenuShortcut(key), let surface = page.windowObservation?.surface else {
+                        return BrainActed(kind: .notDone, note: "that shortcut is left to the user.")
+                    }
+                    let origin = WindowPressOrigin(target: target, surface: surface, startedAt: started)
+                    let path = await driver.resolveMenuShortcut(key, from: origin)
+                    if driver.userInteracted(since: started) {
+                        throw WindowLeft(why: "I stopped because you used the keyboard or mouse before the shortcut.")
+                    }
+                    guard let path, path.requiredShortcut == key, hasObservedMenu(path, on: page) else {
+                        return BrainActed(kind: .notDone, note: "that shortcut has no confirmed menu item.")
+                    }
+                    return try await chooseMenu(path, from: origin, on: page)
+                }
+                guard !target.menuOnly else { return BrainActed(kind: .notDone, note: "this app currently exposes only menus.") }
+                switch await driver.pressKey(key, in: target, on: page, startedAt: started) {
+                case .pressed:
+                    await actedNow()
+                    return BrainActed(kind: .done)
+                case .notPressed(let why):
+                    if driver.userInteracted(since: started) {
+                        throw WindowLeft(why: "I stopped because you used the keyboard or mouse before the shortcut.")
+                    }
+                    return BrainActed(kind: .notDone, note: why)
+                case .unconfirmedAfterPress:
+                    throw WindowLeft(why: "I could not verify where the shortcut landed, so I stopped.")
+                }
+            case .menu(let path):
+                guard let menu = WindowMenuPath(path), hasObservedMenu(menu, on: page),
+                      let surface = page.windowObservation?.surface else {
+                    return BrainActed(kind: .notDone, note: "use an unambiguous title from the current menu list.")
+                }
+                return try await chooseMenu(menu, from: WindowPressOrigin(target: target, surface: surface, startedAt: started),
+                                            on: page)
+            }
+        }
+
+        private func pressOrigin(on page: ObservedPage, startedAt: TimeInterval) -> WindowPressOrigin? {
+            guard computer, let observation = page.windowObservation else { return nil }
+            let pointerWindow = page.windows.first(where: \.current).flatMap { last?.desktopWindows[$0.id]?.record }
+            return WindowPressOrigin(target: target, surface: observation.surface, startedAt: startedAt,
+                                     pointerWindow: pointerWindow, pointerAddress: page.url.hasPrefix("app:") ? nil : page.url)
+        }
+
+        private func visualSight(on page: ObservedPage, startedAt: TimeInterval, webArea: UserWindowRef? = nil,
+                                 find: WindowVisualPlayback.Find) async -> WindowVisualSight? {
+            guard isCurrent(page), !page.flags.loginForm, !page.flags.paymentForm,
+                  !page.elements.contains(where: \.touchesSecret),
+                  var origin = pressOrigin(on: page, startedAt: startedAt) else { return nil }
+            origin.visualWebArea = webArea
+            let buttons = page.elements.filter { $0.role == "button" && $0.name.isEmpty && $0.disabled != true }
+            let clocks = page.elements.filter { $0.role == "timer" || $0.role == "slider" }
+            let handles = last?.handles ?? [:]
+            return await driver.visualPlayback(from: origin, buttons: buttons.compactMap { handles[$0.index] },
+                                               timelines: clocks.compactMap { handles[$0.index] }, find: find)
+        }
+
+        private func visualControls(on page: ObservedPage, startedAt: TimeInterval, webArea: UserWindowRef? = nil,
+                                    find: WindowVisualPlayback.Find) async -> WindowVisualControls? {
+            guard case .controls(let controls)? = await visualSight(on: page, startedAt: startedAt, webArea: webArea, find: find)
+            else { return nil }
+            return controls
+        }
+
+        private struct PlaybackClock {
+            let handle: WindowHandle
+            let label: String
+            var sample: WindowPlaybackSample
+            var sharedRegion: UserWindowRef? = nil
+            var advances = 0
+        }
+
+        /// The player's one elapsed clock, bound to the chosen slider by reading the same time before Play — by
+        /// structure, never by the words of the player's other sliders.
+        private func companionClock(to before: WindowPlaybackSample, control: WindowHandle,
+                                    on page: ObservedPage) async -> PlaybackClock? {
+            guard !page.truncated, let region = before.context.region else { return nil }
+            let clocks = page.elements.filter { $0.role == "timer" && last?.handles[$0.index]?.playbackRegion == region }
+            guard clocks.count == 1, let clock = clocks.first,
+                  let handle = last?.handles[clock.index],
+                  let sample = await driver.playbackSample(handle, control: control, in: target, matching: nil, within: region),
+                  sample.context == before.context, sample.position == before.position else { return nil }
+            return PlaybackClock(handle: handle, label: "visible elapsed time", sample: sample, sharedRegion: region)
+        }
+
+        private func playVideo(button: Int, timeline: Int, on page: ObservedPage,
+                               visual: (controls: WindowVisualControls, startedAt: TimeInterval)? = nil) async throws -> BrainActed {
+            verifiedPlayer = nil
+            let unconfirmed = BrainActed(kind: .notDone, note: "the selected player's time could not verify playback.")
+            guard !target.menuOnly,
+                  let surface = page.windowObservation?.surface,
+                  let control = page.elements.first(where: { $0.index == button && ["button", "action"].contains($0.role) }),
+                  let clock = page.elements.first(where: { $0.index == timeline && ["slider", "timer"].contains($0.role) }),
+                  let buttonHandle = last?.handles[button], let timelineHandle = last?.handles[timeline]
+            else { return unconfirmed }
+            if let choice = playbackChoice, let region = choice.region {
+                guard let expectedRef = choice.regionRef, control.context == region, clock.context == region,
+                      buttonHandle.playbackRegion == expectedRef, timelineHandle.playbackRegion == expectedRef
+                else { return Self.differentPlayer }
+            }
+            guard let before = await driver.playbackSample(timelineHandle, control: buttonHandle, in: target,
+                                                           matching: nil, within: nil),
+                  !attemptedPlayers.contains(before.group) else { return unconfirmed }
+            let region = control.context ?? clock.context
+            if let region {
+                guard let reference = before.context.region, buttonHandle.playbackRegion == reference,
+                      timelineHandle.playbackRegion == reference, control.context == region, clock.context == region
+                else { return unconfirmed }
+            }
+            var observed = [PlaybackClock(handle: timelineHandle, label: clock.name, sample: before)]
+            if clock.role == "slider", let companion = await companionClock(to: before, control: buttonHandle, on: page) {
+                observed.append(companion)
+            }
+            let action = AgentAction(operation: .click, target: control, destination: nil, payload: nil, isPlannedSearch: false)
+            let pressed = try await act(action, on: page, visual: visual) {
+                guard await self.isChosenWindow(page) else { return false }
+                for candidate in observed {
+                    guard let fresh = await self.driver.playbackSample(candidate.handle, control: buttonHandle, in: self.target,
+                                                                        matching: candidate.sharedRegion == nil ? nil : candidate.sample.group,
+                                                                        within: candidate.sharedRegion),
+                          fresh.isSamePlayer(as: candidate.sample), fresh.position == candidate.sample.position else { return false }
+                }
+                try await self.stillThere()
+                return true
+            }
+            guard pressed.kind == .done else { return pressed }
+            attemptedPlayers.append(before.group)
+            let started = ProcessInfo.processInfo.systemUptime
+            let deadline = ContinuousClock.now + .seconds(4)
+            while ContinuousClock.now < deadline {
+                try await stillThere()
+                guard !driver.userInteracted(since: started) else { return unconfirmed }
+                var next: [PlaybackClock] = []
+                for var candidate in observed {
+                    guard let sample = await driver.playbackSample(candidate.handle, control: buttonHandle, in: target,
+                                                                   matching: candidate.sample.group, within: candidate.sharedRegion),
+                          sample.isSamePlayer(as: candidate.sample), sample.position >= candidate.sample.position else { continue }
+                    if sample.position > candidate.sample.position { candidate.advances += 1 }
+                    candidate.sample = sample
+                    next.append(candidate)
+                }
+                try await stillThere()
+                guard !next.isEmpty, !driver.userInteracted(since: started) else { return unconfirmed }
+                observed = next
+                if let confirmed = observed.first(where: { $0.advances >= 2 }) {
+                    if let selected = visual?.controls {
+                        // Structure, not words: the same button now shows other text, and its clock moved on.
+                        guard let seen = await visualControls(on: page, startedAt: started, webArea: selected.webArea,
+                                                              find: .sameControl(selected.player)),
+                              seen.matches(selected), !seen.player.hasSameLabel(as: selected.player),
+                              !driver.userInteracted(since: started) else { return unconfirmed }
+                        try await stillThere()
+                        if seen.player.reading.position <= selected.player.reading.position {
+                            try await Task.sleep(for: .milliseconds(350))
+                            continue
+                        }
+                    }
+                    verifiedPlayer = (surface, buttonHandle, confirmed.handle, confirmed.sample,
+                                      visual?.controls.player.label ?? control.name, confirmed.label, region, confirmed.sharedRegion)
+                    return BrainActed(kind: .done)
+                }
+                try await Task.sleep(for: .milliseconds(350))
+            }
+            return unconfirmed
+        }
+
+        func playbackEvidence(on page: ObservedPage) async throws -> String? {
+            guard let player = verifiedPlayer, isCurrent(page), page.windowObservation?.surface == player.surface else { return nil }
+            try await stillThere()
+            guard let now = await driver.playbackSample(player.timeline, control: player.button, in: target,
+                                                        matching: player.sample.group, within: player.sharedRegion),
+                  now.isSamePlayer(as: player.sample), now.position >= player.sample.position else { return nil }
+            try await stillThere()
+            if let region = player.region, player.sharedRegion == nil {
+                guard let reference = now.context.region, page.elements.contains(where: { element in
+                    guard element.context == region, let handle = last?.handles[element.index],
+                          handle.playbackRegion == reference, let live = handle.element
+                    else { return false }
+                    return UserWindowRef(element: live) == now.timeline
+                }) else { return nil }
+            }
+            let region = player.region.map { " in region \(String(reflecting: $0))" } ?? ""
+            return "Selected Play control \(String(reflecting: player.buttonLabel.prefix(120))) and its timeline "
+                + "\(String(reflecting: player.timelineLabel.prefix(120)))\(region). The same timeline advanced after Play "
+                + "and remains readable at position \(now.position)."
+        }
+
+        private func hasObservedMenu(_ menu: WindowMenuPath, on page: ObservedPage) -> Bool {
+            page.menus.filter { $0 == menu.titles[0] }.count == 1
+        }
+
+        private func chooseMenu(_ menu: WindowMenuPath, from origin: WindowPressOrigin,
+                                on page: ObservedPage) async throws -> BrainActed {
+            let name = menu.titles[menu.titles.count - 1]
+            let item = ObservedElement(index: 0, role: "menuitem", name: name, text: name, href: nil, inputType: nil,
+                                       heading: nil, region: .header, inViewport: true,
+                                       context: menu.titles.joined(separator: " > "), formAction: nil, formMethod: nil,
+                                       formSubmitLabel: nil, options: nil, checked: nil)
+            let action = AgentAction(operation: .click, target: item, destination: nil, payload: nil, isPlannedSearch: false)
+            let engine = run.parts.engine, goal = run.goal
+            let summary = PageSummary(url: page.url, title: page.title, text: String(page.text.prefix(2_000)))
+            let risk: Double?
+            switch try await run.askEngine(usage: { $0.usage }, {
+                try await engine.risk(of: action, on: summary, goal: goal)
+            }) {
+            case .ended(let ending):
+                ended = ending
+                return BrainActed(kind: .ended, note: "The agent's service ended the errand.")
+            case .missed: risk = nil
+            case .answered(let answer): risk = answer.irreversible
+            }
+            guard WindowRails.press(named: name, irreversible: risk, mayCommit: false) == .act else {
+                return BrainActed(kind: .notDone, note: "this menu action is left to the user.")
+            }
+            try await stillThere()
+            guard isCurrent(page) else { return Self.staleLook }
+            guard !driver.userInteracted(since: origin.startedAt) else {
+                throw WindowLeft(why: "I stopped because you used the keyboard or mouse before the menu action.")
+            }
+            let outcome = await driver.chooseMenu(menu, from: origin)
+            try run.checkpoint()
+            try checkAfterPress(startedAt: origin.startedAt, direct: true)
+            switch outcome {
+            case .pressed:
+                await actedNow()
+                return BrainActed(kind: .done)
+            case .notPressed(let note): return BrainActed(kind: .notDone, note: note)
+            case .unconfirmedAfterPress:
+                throw WindowLeft(why: "I could not verify the menu action, so I stopped.")
+            }
+        }
+
+        private func adopt(_ opened: WindowTarget?, startedAt started: TimeInterval,
+                           operation: String) async throws -> BrainActed {
+            try run.checkpoint()
+            guard !driver.userInteracted(since: started) else {
+                throw WindowLeft(why: "I stopped because you used the keyboard or mouse while I was \(operation).")
+            }
+            guard let opened, driver.runs(opened), driver.frontmost() == opened.pid,
+                  await destinationStillMatches(opened) else {
+                if driver.frontmost() != target.pid {
+                    throw WindowLeft(why: "I could not confirm the new window while \(operation), so I stopped.")
+                }
+                try await stillThere()
+                return BrainActed(kind: .notDone, note: "the requested window could not be confirmed; look again.")
+            }
+            try run.checkpoint()
+            guard !driver.userInteracted(since: started) else {
+                throw WindowLeft(why: "I stopped because you used the keyboard or mouse while I was \(operation).")
+            }
+            guard driver.frontmost() == opened.pid, driver.runs(opened) else {
+                throw WindowLeft(why: "The app lost focus before I could use its window, so I stopped.")
+            }
+            target = opened
+            window = opened.window
+            document = opened.document
+            verifiedFocusAt = nil
+            activeWindowPreview = nil
+            verifiedPlayer = nil
+            last = nil
+            typedField = nil
+            knownWindows = []
+            acted = false
+            return BrainActed(kind: .done)
+        }
+
+        private func destinationStillMatches(_ destination: WindowTarget) async -> Bool {
+            if let window = destination.window { return await currentFocus(in: destination) == window }
+            guard computer, destination.menuOnly else { return false }
+            return await driver.menuOnlyAvailable(destination)
+        }
+
+        func enter(after field: ObservedElement, typed: String, on page: ObservedPage) async throws -> BrainActed {
+            try await stillThere()
+            guard isCurrent(page) else { return Self.staleLook }
+            guard WindowRails.enter(mayCommit: authority.send) == .act else {
+                return BrainActed(kind: .notDone, note: "Enter would send, and the user did not ask to send: it is left to "
+                                  + "the user. Stop here and call done, saying it is ready for them.")
+            }
+            guard let binding = typedField, binding.element == field, binding.planned == typed,
+                  binding.surface == page.windowObservation?.surface else {
+                return BrainActed(kind: .notDone, note: "the field was not filled here, so Enter is left to the user.")
+            }
+            guard await driver.pressReturn(in: binding.handle, expecting: binding.verified, of: target.pid) else {
+                return BrainActed(kind: .notDone, note: "the field changed or lost focus; Enter was left to the user.")
+            }
+            typedField = nil
+            await actedNow()
+            return BrainActed(kind: .done, sent: true)
+        }
+
+        func scroll(down: Bool, pages: Double, on page: ObservedPage) async throws {
+            guard playbackChoice == nil else { return }
+            try await stillThere()
+            guard isCurrent(page) else { throw WindowLeft(why: "The window observation expired, so I stopped.") }
+            guard !target.menuOnly else { throw WindowLeft(why: "This app currently exposes only menus, so I could not scroll.") }
+            await driver.scroll(down: down, pages: pages, in: target.pid)
+        }
+
+        func evaluate(_ script: String) async throws -> String { "" }
+
+        func pageText() async throws -> String { last?.fullText ?? "" }
     }
 }

@@ -60,6 +60,37 @@ final class BrainTurnTests: XCTestCase {
         ])
     }
 
+    /// ITER-089 — the screen's own actions read back: an app by its name, a window by its number in the open
+    /// windows, a menu item by its path.
+    func testTheScreensActionsReadBack() throws {
+        let arguments = #"""
+        {"evaluation_previous_goal": "", "memory": "", "next_goal": "",
+         "action": [{"open_app": {"name": "Notes"}}, {"focus_window": {"window": 3}},
+                    {"menu": {"path": "Playback > Next"}}]}
+        """#
+        let turn = try XCTUnwrap(BrainTurn(arguments: arguments))
+        XCTAssertEqual(turn.actions, [.openApp(name: "Notes"), .focusWindow(window: 3), .menu(path: "Playback > Next")])
+        XCTAssertEqual(turn.actions.map(\.name), ["open_app", "focus_window", "menu"])
+        // Each one moves the agent or opens something: the actions after it in the step wait for the next look.
+        XCTAssertTrue(turn.actions.allSatisfy(\.changesPage))
+        // The web's set is the browser's, unchanged: none of these is offered there.
+        XCTAssertTrue(BrainAction.names.isDisjoint(with: ["open_app", "focus_window", "menu"]))
+    }
+
+    /// A player's visible Play control is named by the exact text the screen shows; without a label the labels are
+    /// listed first. Anything else in it is not understood.
+    func testAVisiblePlayControlIsReadByTheLabelTheBrainNamed() throws {
+        let arguments = #"""
+        {"evaluation_previous_goal": "", "memory": "", "next_goal": "",
+         "action": [{"play_visible_video": {}}, {"play_visible_video": {"label": " 再生 "}},
+                    {"play_visible_video": {"label": ""}}, {"play_visible_video": {"button": 1}}]}
+        """#
+        let turn = try XCTUnwrap(BrainTurn(arguments: arguments))
+        XCTAssertEqual(turn.actions.count, 4)
+        XCTAssertEqual(Array(turn.actions.prefix(2)), [.playVisibleVideo(label: nil), .playVisibleVideo(label: "再生")])
+        XCTAssertTrue(turn.actions.dropFirst(2).allSatisfy { if case .notUnderstood = $0 { true } else { false } })
+    }
+
     /// A search names its engine — DuckDuckGo unless Bing or Brave is asked for — and builds its address from the
     /// query alone.
     func testASearchNamesItsEngine() throws {

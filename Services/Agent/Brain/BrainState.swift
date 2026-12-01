@@ -8,6 +8,16 @@ struct BrainTab: Equatable, Sendable {
     let current: Bool
 }
 
+/// A native window offered to the brain by its number, with the front window marked.
+struct BrainWindow: Equatable, Sendable {
+    let id: Int
+    let app: String
+    let title: String
+    let current: Bool
+    var onScreen = true
+    var monitorIndex: Int? = nil
+}
+
 /// The steps so far, as the brain reads them back each step (`<agent_history>`).
 struct BrainHistory: Equatable, Sendable {
     struct Step: Equatable, Sendable {
@@ -120,6 +130,79 @@ extension BrainPrompt {
     /// reference's structured output, whose done carries the data in the shape asked (`output_model_schema`, MIT).
     static let tableTool: CDPValue = agentOutput(.object((actions.object ?? [:]).merging(["done": tableDone]) { $1 }))
 
+    /// The tool in the window the user is looking at (ITER-084): the same AgentOutput, offering only what a window
+    /// takes — read, write, press — in a window's words.
+    static let windowTool: CDPValue = agentOutput(.object(windowActions))
+
+    static let computerTool: CDPValue = {
+        var actions = windowActions
+        actions["select_dropdown"] = nil
+        actions["send_keys"] = nil
+        actions["input"] = action("Append text in the indexed field, or write it if the field is empty.",
+                                  ["index": windowIndex, "text": ["type": "string"]], required: ["index", "text"])
+        actions["press_key"] = action("Press a shortcut in the current window. Use the listed control when possible.",
+                                      ["keys": ["type": "string", "description": "One key or chord, such as Space or Shift+N"]],
+                                      required: ["keys"])
+        actions["inspect_window"] = action("Read the web page's control labels in an on-screen window without bringing it forward.",
+                                           ["window": ["type": "integer", "description": "Window number from the open windows list"]],
+                                           required: ["window"])
+        actions["play_video"] = action("Resume the selected video and read back advancing time from that same player.",
+                                       ["button": windowIndex, "timeline": windowIndex], required: ["button", "timeline"])
+        actions["play_visible_video"] = action("With visual permission, play a video whose Play control shows only on screen in the selected browser window. Without a label it presses nothing and lists the visible labels beside the player's clock.",
+                                               ["label": ["type": "string", "description": "The exact visible label of the Play control, copied from that list"]])
+        actions["clarify_playback"] = action("Ask which paused video to resume. Use alone before acting, with at least two observed choices.",
+                                             ["text": ["type": "string"],
+                                              "windows": ["type": "array", "items": ["type": "integer"]],
+                                              "regions": ["type": "array", "items": ["type": "string"]]],
+                                             required: ["text"])
+        actions["recall"] = action("Read the user's name or email, if known.",
+                                  ["question": ["type": "string"]], required: ["question"])
+        return agentOutput(.object(actions))
+    }()
+
+    private static let windowIndex: CDPValue = ["type": "integer", "description": "Element index from window_state"]
+
+    private static let windowActions: [String: CDPValue] = [
+        "click": action("Press (click) element by index.", ["index": windowIndex], required: ["index"]),
+        "input": action("Input text into element by index. Clears existing text by default; pass text=\"\" to clear only, or clear=False to append to the end.",
+                        ["index": windowIndex,
+                         "text": ["type": "string", "description": "Text to enter. With clear=True, text=\"\" clears the field without typing."],
+                         "clear": ["type": "boolean", "description": "Clear existing text before typing. Set to False to append instead."]],
+                        required: ["index", "text"]),
+        "select_dropdown": action("Choose an option of a pop-up or list element.",
+                                  ["index": windowIndex, "text": ["type": "string", "description": "exact text of the option"]],
+                                  required: ["index", "text"]),
+        "scroll": action("Scroll the window by pages. down=True/False (True=scroll down, False=scroll up, default=True). Optional: pages=0.5-10.0 (default 1.0).",
+                         ["down": ["type": "boolean"], "pages": ["type": "number"]]),
+        "send_keys": action("Press Enter in the field you just typed into. In a chat or a mail Enter sends: the app does it only when the user request asks to send. Only Enter can be pressed.",
+                            ["keys": ["type": "string", "description": "Enter"]], required: ["keys"]),
+        "wait": action("Wait for x seconds.", ["seconds": ["type": "number"]]),
+        "search_page": action("Search the window's whole text for a pattern (like grep). Zero LLM cost, instant. Returns matches with surrounding context. The pattern is plain text.",
+                              ["pattern": ["type": "string", "description": "Text to search for in the window's text"],
+                               "case_sensitive": ["type": "boolean", "description": "Case-sensitive search (default: case-insensitive)"],
+                               "context_chars": ["type": "integer", "description": "Characters of surrounding context per match"],
+                               "max_results": ["type": "integer", "description": "Maximum matches to return"]],
+                              required: ["pattern"]),
+        "extract": action("LLM extracts structured data from the window's whole text — a long thread, a long document. Use start_from_char if a previous extraction was truncated.",
+                          ["query": ["type": "string"],
+                           "start_from_char": ["type": "integer", "description": "Use this for a long window to start from a specific character (not index in window_state)"]],
+                          required: ["query"]),
+        "recall": action("Read the user's own details that the user told this app: their name and email; more only when the user request asks to fill something with them. Returns what it knows, or nothing.",
+                         ["question": ["type": "string"]], required: ["question"]),
+        "done": action("Complete task. Only report actions you performed and what you read in this session.",
+                       ["text": ["type": "string", "description": "Final message to the user: what you wrote and where, or what you found. ONLY report what you did or observed in this session."],
+                        "success": doneSuccess], required: ["text"]),
+        "open_app": action("Open an app by its name, or bring it forward when it is open; the next step shows its window.",
+                           ["name": ["type": "string", "description": "The app's name as the user or the open windows name it"]],
+                           required: ["name"]),
+        "focus_window": action("Go to one of the open windows listed in window_state, by its number.",
+                               ["window": ["type": "integer", "description": "Window number from the open windows list"]],
+                               required: ["window"]),
+        "menu": action("Choose a menu item of the app in front by its path from the menu bar, as window_state lists the menus.",
+                       ["path": ["type": "string", "description": "Menu titles from the bar down, joined by \" > \", e.g. \"Playback > Next\""]],
+                       required: ["path"]),
+    ]
+
     private static func agentOutput(_ actions: CDPValue) -> CDPValue { [
         "type": "function",
         "function": [
@@ -218,11 +301,38 @@ extension BrainPrompt {
     /// step count — the reference's `get_user_message` without screenshots. A control the previous look did not
     /// have, on the same page, is starred.
     static func state(goal: String, history: BrainHistory, plan: BrainPlan, tabs: [BrainTab], page: ObservedPage,
-                      previous: ObservedPage?, readState: [String], step: Int, maxSteps: Int, today: String) -> String {
+                      previous: ObservedPage?, readState: [String], step: Int, maxSteps: Int, today: String,
+                      place: BrainPlace = .web) -> String {
         var text = "<user_request>\n\(goal)\n</user_request>\n\n"
         let past = history.description
         text += "<agent_history>\n" + (past.isEmpty ? "" : past + "\n") + "</agent_history>\n\n"
         text += "<agent_state>\n<plan>\n\(plan.description)\n</plan>\n</agent_state>\n"
+        if let startingApp = place.startingApp {
+            let app = page.windowObservation?.surface.app ?? page.windows.first(where: \.current)?.app ?? startingApp
+            text += "<window_state>\nApp: \(app)\nWindow: \(page.title.prefix(80))\n\n"
+            if !page.windows.isEmpty {
+                text += "Open windows:\n"
+                for window in page.windows {
+                    var position = window.current ? " (in front)" : (window.onScreen ? "" : " (off screen)")
+                    if case .computer = place, window.onScreen, let monitor = window.monitorIndex {
+                        position += " (monitor \(monitor))"
+                    }
+                    let title = window.title.split(whereSeparator: \.isNewline).joined(separator: " ")
+                    let label = title.isEmpty ? window.app : "\(window.app) - \(title.prefix(80))"
+                    text += "[\(window.id)] \(label)\(position)\n"
+                }
+            }
+            if !page.menus.isEmpty { text += "Menus of \(app): \(page.menus.joined(separator: ", "))\n" }
+            if !page.windows.isEmpty || !page.menus.isEmpty { text += "\n" }
+            text += "Interactive elements" + (page.truncated ? " (more in the window than shown: scroll)" : "")
+                + ":\n" + elements(of: page, previous: previous, valueChars: WindowTyping.shownChars) + "\n"
+            text += "Window text:\n" + (page.text.isEmpty ? "" : page.text + "\n")
+                + (page.textCut ? "[Text cut: scroll, use search_page or extract for the rest]" : "[End of page]") + "\n"
+            text += "</window_state>\n"
+            if !readState.isEmpty { text += "<read_state>\n" + readState.joined(separator: "\n") + "\n</read_state>\n" }
+            text += "<step_info>Step\(step) maximum:\(maxSteps)\nToday:\(today)</step_info>\n"
+            return text
+        }
         text += "<browser_state>\n"
         if let current = tabs.first(where: \.current) { text += "Current tab: \(current.id)\n" }
         text += "Available tabs:\n"
@@ -239,10 +349,12 @@ extension BrainPrompt {
     }
 
     /// Every control on its own line, its own words under it, a section's heading before its first control.
-    static func elements(of page: ObservedPage, previous: ObservedPage?) -> String {
+    static func elements(of page: ObservedPage, previous: ObservedPage?, valueChars: Int = 80) -> String {
         guard !page.elements.isEmpty else { return "empty page" }
         let seen: Set<ElementIdentity>? = previous.flatMap { before in
-            before.liveAddress == page.liveAddress ? Set(before.elements.map(before.identity(of:))) : nil
+            guard before.liveAddress == page.liveAddress,
+                  before.windowObservation?.surface == page.windowObservation?.surface else { return nil }
+            return Set(before.elements.map(before.identity(of:)))
         }
         var lines: [String] = []
         var heading: String?
@@ -250,26 +362,33 @@ extension BrainPrompt {
             if let section = element.heading, !section.isEmpty, section != heading { lines.append("## \(section)") }
             heading = element.heading ?? heading
             let isNew = seen.map { !$0.contains(page.identity(of: element)) } ?? false
-            lines.append((isNew ? "*" : "") + "[\(element.index)]<\(element.role)" + attributes(of: element, on: page) + " />")
+            lines.append((isNew ? "*" : "") + "[\(element.index)]<\(element.role)"
+                         + attributes(of: element, on: page, valueChars: valueChars) + " />")
             let words = element.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !words.isEmpty { lines.append("\t" + String(words.prefix(150))) }
         }
         return lines.joined(separator: "\n")
     }
 
-    private static func attributes(of element: ObservedElement, on page: ObservedPage) -> String {
+    private static func attributes(of element: ObservedElement, on page: ObservedPage, valueChars: Int) -> String {
         var parts: [String] = []
         let words = element.text.trimmingCharacters(in: .whitespacesAndNewlines)
         if !element.name.isEmpty, element.name != words { parts.append("name=\(element.name.prefix(80))") }
         if let type = element.inputType, !type.isEmpty, !["submit", "button"].contains(type) { parts.append("type=\(type)") }
         if let href = element.href { parts.append("href=\(shown(href, from: page.url))") }
-        if let value = element.value { parts.append("value=\"\(value.prefix(80))\"") }
+        if let value = element.value { parts.append("value=\"\(value.prefix(valueChars))\"") }
         if let checked = element.checked { parts.append(checked ? "checked" : "unchecked") }
         if let options = element.options {
             parts.append("options=\"" + options.prefix(12).joined(separator: "|") + (options.count > 12 ? "|…" : "") + "\"")
         }
         if element.submits == true { parts.append("submits") }
-        if let row = element.context, !row.isEmpty { parts.append("row=\"\(row.prefix(80))\"") }
+        if let context = element.context, !context.isEmpty {
+            if page.windowObservation != nil {
+                parts.append("region=\(String(reflecting: String(context.prefix(80))))")
+            } else {
+                parts.append("row=\"\(context.prefix(80))\"")
+            }
+        }
         return parts.isEmpty ? "" : " " + parts.joined(separator: " ")
     }
 

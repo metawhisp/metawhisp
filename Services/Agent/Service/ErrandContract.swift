@@ -43,6 +43,9 @@ enum ErrandAdmission: Equatable {
         case macAsleep
         /// The app is quitting.
         case appQuitting
+        /// An errand in the user's window waits for none: another one runs (ITER-084). The window it was asked in
+        /// may be another by the time its turn comes.
+        case busy
     }
 }
 
@@ -118,6 +121,18 @@ enum ErrandEvent: Equatable {
     case amended(ErrandOutcome)
 }
 
+struct PlaybackChoice: Codable, Equatable, Sendable {
+    let title: String
+    let monitor: Int?
+    let windowID: Int
+    var region: String? = nil
+    /// AX references can be reused in this process only.
+    var preview: WindowPreview? = nil
+    var regionRef: UserWindowRef? = nil
+
+    private enum CodingKeys: String, CodingKey { case title, monitor, windowID, region }
+}
+
 /// How an errand ended.
 struct ErrandOutcome: Codable, Equatable {
     /// Why an errand ended without running, when something other than a Stop
@@ -173,10 +188,11 @@ struct ErrandOutcome: Codable, Equatable {
     /// says and the card shows in place of the ending's own line; nil for
     /// any other errand, and in an outcome kept before.
     let form: FormEnding?
+    let playbackChoices: [PlaybackChoice]?
 
     init(ending: ErrandRecord.Ending, answer: String?, sources: [URL], sheet: URL?, rows: Int, notRun: NotRun? = nil,
          failure: ErrandRecord.Failure? = nil, retryAt: Date? = nil, sheetFailure: SheetFailure? = nil,
-         form: FormEnding? = nil) {
+         form: FormEnding? = nil, playbackChoices: [PlaybackChoice]? = nil) {
         self.ending = ending
         self.answer = answer
         self.sources = sources
@@ -187,13 +203,14 @@ struct ErrandOutcome: Codable, Equatable {
         self.retryAt = retryAt
         self.sheetFailure = sheetFailure
         self.form = form
+        self.playbackChoices = playbackChoices
     }
 
     /// This outcome with the errand's Sheet, when it names none.
     func withSheet(_ made: URL?) -> ErrandOutcome {
         guard sheet == nil, let made else { return self }
         return ErrandOutcome(ending: ending, answer: answer, sources: sources, sheet: made, rows: rows,
-                             notRun: notRun, failure: failure, retryAt: retryAt, sheetFailure: sheetFailure, form: form)
+                             notRun: notRun, failure: failure, retryAt: retryAt, sheetFailure: sheetFailure, form: form, playbackChoices: playbackChoices)
     }
 }
 
@@ -227,6 +244,10 @@ struct ErrandSetup {
     /// The user's own words.
     let goal: String
     let bridge: any BrowserBridge
+    /// Where it works (ITER-084): a window errand is given no browser that works (`NoBrowser`).
+    var place: ErrandPlace = .web
+    /// The user's own words of the request, apart from MetaChat's goal: what alone says it may send (ITER-084).
+    var userWords: String = ""
     /// Asks the user about one action (ITER-074 §7.1), the shape of
     /// `AgentRun.Collaborators.confirm`: the first answer, or nil — No — after
     /// `ConfirmationRequest.answerWindow`, at Stop, or once the errand has
@@ -258,3 +279,10 @@ struct ErrandSetup {
 }
 
 typealias ErrandRunnerFactory = @MainActor (ErrandSetup) -> any ErrandRunner
+
+/// Where an errand works (ITER-084): the errand's own browser tab, or the window the user is looking at.
+enum ErrandPlace: Equatable, Sendable {
+    case web
+    case window(WindowTarget)
+    case computer(WindowTarget?)
+}

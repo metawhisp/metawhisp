@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import Foundation
 import ScreenCaptureKit
 import SwiftData
@@ -338,7 +339,7 @@ final class ScreenContextService: ObservableObject {
     }
 
     /// Apps that should never be captured (privacy-sensitive).
-    private let defaultBlacklist: Set<String> = [
+    private nonisolated static let defaultBlacklist: Set<String> = [
         "com.apple.Passwords",
         "com.apple.keychainaccess",
         "1Password",
@@ -492,7 +493,7 @@ final class ScreenContextService: ObservableObject {
     /// relaunch.
     private func currentPolicy() -> (blacklist: Set<String>, whitelist: Set<String>?) {
         ScreenContextPolicy.effective(
-            alwaysExcluded: defaultBlacklist,
+            alwaysExcluded: Self.defaultBlacklist,
             mode: AppSettings.shared.screenContextMode,
             appList: AppSettings.shared.screenContextAppList
         )
@@ -521,6 +522,71 @@ final class ScreenContextService: ObservableObject {
             defaultExcluded: [],
             isCancelled: isCancelled
         )?.snapshot
+    }
+
+    /// Read only the verified window the user had when they sent the MetaChat question.
+    func readChatWindow(_ target: WindowTarget) async -> String? {
+        guard let window = target.window, let bundleID = target.bundleID else { return nil }
+        let epoch = captureEpoch
+        func permitsRead() -> Bool {
+            guard !Task.isCancelled, !IsSecureEventInputEnabled(), epoch == captureEpoch,
+                  AppSettings.shared.screenContextEnabled, target.stillRuns,
+                  let front = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                  front == target.pid || (front == ProcessInfo.processInfo.processIdentifier && UserWindow.shared.pid == target.pid)
+            else { return false }
+            let policy = currentPolicy()
+            return ScreenContextPolicy.isAmbientCaptureAllowed(appName: target.app, bundleID: bundleID,
+                blacklist: policy.blacklist, whitelist: policy.whitelist, defaultExcluded: [])
+        }
+
+        func boundsOfWindow() async -> CGRect? {
+            await Deadline.run(within: WindowTarget.captureLimit) {
+                await Task.detached(priority: .userInitiated) { WindowReader.bounds(of: window.element) }.value
+            } ?? nil
+        }
+
+        guard permitsRead(), await WindowTarget.captureComputer(pid: target.pid, allowingMenusOnly: false) == target,
+              let bounds = await boundsOfWindow(), permitsRead(),
+              let capture = await captureScreenshot(frontPID: target.pid, recognizeText: true, boundWindow: bounds,
+                                                     isCancelled: { !permitsRead() }),
+              permitsRead(), await WindowTarget.captureComputer(pid: target.pid, allowingMenusOnly: false) == target,
+              await boundsOfWindow() == bounds, permitsRead() else { return nil }
+        return capture.ocrText
+    }
+
+    /// The action path reads one selected window locally. Its frame is never retained for Visual mode.
+    func readSelectedPlaybackWindow(_ target: WindowTarget, expected: WindowInventory.Record) async -> [ScreenOCR.Block]? {
+        guard let window = target.window, expected.pid == target.pid else { return nil }
+        let epoch = captureEpoch
+        func permitsRead() -> Bool {
+            epoch == captureEpoch && !Task.isCancelled && Self.permitsVisualPlayback(in: target)
+        }
+        guard permitsRead(), await WindowTarget.captureComputer(pid: target.pid, allowingMenusOnly: false) == target,
+              permitsRead(), let capture = await captureScreenshot(frontPID: target.pid, boundWindow: expected.bounds,
+                                                                  exactWindow: expected, isCancelled: { !permitsRead() }),
+              permitsRead(), capture.windowID == expected.id,
+              capture.image.width == Int(expected.bounds.width), capture.image.height == Int(expected.bounds.height)
+        else { return nil }
+        let reading = await ScreenOCR.recognize(capture.image)
+        guard permitsRead(), await WindowTarget.captureComputer(pid: target.pid, allowingMenusOnly: false) == target,
+              (await Deadline.run(within: WindowTarget.captureLimit, { () -> CGRect? in
+                  guard AXUIElementSetMessagingTimeout(window.element, WindowReader.keyMessagingTimeout) == .success else { return nil }
+                  return WindowReader.bounds(of: window.element)
+              }) ?? nil) == expected.bounds, permitsRead() else { return nil }
+        return reading.blocks
+    }
+
+    nonisolated static func permitsVisualPlayback(in target: WindowTarget) -> Bool {
+        let defaults = UserDefaults.standard
+        guard defaults.bool(forKey: "screenContextEnabled"), defaults.bool(forKey: "screenAgentVisualConsent"),
+              CGPreflightScreenCaptureAccess(), !IsSecureEventInputEnabled(), target.stillRuns,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid,
+              let bundleID = target.bundleID, WindowInventory.mayList(bundleID: bundleID) else { return false }
+        let policy = ScreenContextPolicy.effective(alwaysExcluded: defaultBlacklist,
+                                                   mode: defaults.string(forKey: "screenContextMode") ?? "blacklist",
+                                                   appList: defaults.string(forKey: "screenContextAppList") ?? "")
+        return ScreenContextPolicy.isAmbientCaptureAllowed(appName: target.app, bundleID: bundleID,
+            blacklist: policy.blacklist, whitelist: policy.whitelist, defaultExcluded: [])
     }
 
     // MARK: - Private
@@ -845,6 +911,8 @@ final class ScreenContextService: ObservableObject {
     private func captureScreenshot(
         frontPID: pid_t,
         recognizeText: Bool = false,
+        boundWindow: CGRect? = nil,
+        exactWindow: WindowInventory.Record? = nil,
         isCancelled: () -> Bool = { Task.isCancelled }
     ) async -> (image: CGImage, windowID: Int, windowTitle: String?, ocrText: String, frame: CGImage?)? {
         guard #available(macOS 14.0, *) else { return nil }
@@ -880,7 +948,8 @@ final class ScreenContextService: ObservableObject {
                     let selection = ActiveAppCaptureFilter.selectFocusedWindow(
                         refs,
                         frontPID: Int(frontPID),
-                        focusedBounds: focusedWindowBounds(pid: frontPID)
+                        focusedBounds: boundWindow ?? focusedWindowBounds(pid: frontPID),
+                        requireExactBounds: boundWindow != nil
                     )
                     guard case .window(let chosenID) = selection else {
                         // Reading every candidate and labelling the result with one of
@@ -893,6 +962,7 @@ final class ScreenContextService: ObservableObject {
                         lastCaptureOutcome = .captureFailed
                         return nil
                     }
+                    if let exactWindow, (chosenID != exactWindow.id || window.frame != exactWindow.bounds) { return nil }
 
                     // Include-only. Filtering a display down by exclusions would still
                     // carry every sibling window of the same app.
@@ -902,6 +972,10 @@ final class ScreenContextService: ObservableObject {
                     config.height = Int(window.frame.height)
                     config.pixelFormat = kCVPixelFormatType_32BGRA
                     config.showsCursor = false
+                    if exactWindow != nil {
+                        config.ignoreShadowsSingleWindow = true
+                        if #available(macOS 14.2, *) { config.includeChildWindows = false }
+                    }
 
                     // The chosen window's OWN title: the AX title was sampled before
                     // the SCShareableContent await, and focus can move between two

@@ -56,7 +56,8 @@ enum ActiveAppCaptureFilter {
     static func selectFocusedWindow(
         _ windows: [WindowRef],
         frontPID: Int,
-        focusedBounds: CGRect?
+        focusedBounds: CGRect?,
+        requireExactBounds: Bool = false
     ) -> FocusSelection {
         let candidates = windows.filter {
             $0.ownerPID == frontPID
@@ -64,6 +65,7 @@ enum ActiveAppCaptureFilter {
                 && $0.layer < Self.overlayLayerFloor
                 && $0.bounds.width > 1
                 && $0.bounds.height > 1
+                && (!requireExactBounds || $0.bounds == focusedBounds)
         }
         guard !candidates.isEmpty else { return .notFound }
 

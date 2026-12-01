@@ -4,13 +4,37 @@ import Foundation
 /// (`browser_use/agent/judge.py` at aa093a8, MIT), text only — this app sends no screenshots — asked whether the
 /// request is done as the answer says, from the request, every step and what it came to, and the answer.
 enum BrainJudge {
+    enum VideoResumeState: String {
+        case playingRequestedVideo = "playing_requested_video"
+        case advertisement, buffering, error, unknown
+
+        var rejection: String? {
+            switch self {
+            case .playingRequestedVideo: nil
+            case .advertisement: "An advertisement is playing instead of the selected video."
+            case .buffering: "The selected video is still buffering."
+            case .error: "The selected player is showing an error."
+            case .unknown: "I could not identify the selected video as the content playing."
+            }
+        }
+    }
+
     struct Verdict: Equatable {
         let passed: Bool
         let reason: String
+        var videoResumeRequested: Bool? = nil
+        var videoResumeState: VideoResumeState? = nil
     }
 
-    static func instruction(today: String) -> String {
-        text.replacingOccurrences(of: "{today}", with: today)
+    static func instruction(today: String, computer: Bool = false) -> String {
+        let dated = text.replacingOccurrences(of: "{today}", with: today)
+        guard computer else { return dated }
+        let computerFields = #"""
+        "video_resume_requested": true or false,
+        "video_resume_state": "playing_requested_video", "advertisement", "buffering", "error", or "unknown",
+        """#
+        return dated.replacingOccurrences(of: "\"reached_captcha\": true or false",
+                                           with: computerFields + "\n\"reached_captcha\": true or false")
     }
 
     /// The verdict in the judge's reply: its JSON object, wherever it stands in the text; nil without one.
@@ -19,7 +43,10 @@ enum BrainJudge {
               let data = String(reply[open...close]).data(using: .utf8),
               let fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let verdict = fields["verdict"] as? Bool else { return nil }
-        return Verdict(passed: verdict, reason: (fields["failure_reason"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
+        return Verdict(passed: verdict,
+                       reason: (fields["failure_reason"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+                       videoResumeRequested: fields["video_resume_requested"] as? Bool,
+                       videoResumeState: (fields["video_resume_state"] as? String).flatMap(VideoResumeState.init(rawValue:)))
     }
 
     private static let text = #"""
