@@ -154,9 +154,12 @@ final class ChromePauseLiveTests: XCTestCase {
         let proxy = try XCTUnwrap(world.proxy)
         let before = proxy.messages.count
         await bridge.show(tab)
-        // The tab's window sweep lists the targets every quarter of a second.
+        // The tab's window sweep lists the targets every quarter of a second, and the fixtures answer Chrome's own
+        // late requests (its favicon) on the same connection: neither is the app's.
+        let answered = world.fixtures.answered
         let sent = proxy.messages.dropFirst(before).compactMap { try? CDPValue.decode($0) }
             .filter { $0["method"]?.string != "Target.getTargets" }
+            .filter { $0["params"]?["requestId"]?.string.map { !answered.contains($0) } ?? true }
         XCTAssertEqual(sent.compactMap { $0["method"]?.string }, ["Target.activateTarget"])
         XCTAssertEqual(sent.first?["params"]?["targetId"]?.string, tab.windowID)
         XCTAssertEqual(fronted, 1)

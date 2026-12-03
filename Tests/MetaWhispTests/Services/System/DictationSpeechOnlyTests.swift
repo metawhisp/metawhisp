@@ -99,14 +99,15 @@ final class DictationSpeechOnlyTests: XCTestCase {
 
     // MARK: - Silence after the words
 
-    /// AC #1: the dictation that ended in the sentence never said.
-    func testADictationHeldPastTheLastWordGetsNoUnsaidEnding() {
+    /// A dictation held past its last word reaches the recognizer whole, words and silence. Owner, 2026-12-03
+    /// («davai»): cutting the silence cut his own words, so a filler written over a held key's tail is the accepted
+    /// cost until a voice detector is proven on his microphone (TASK-7).
+    func testADictationHeldPastTheLastWordReachesTheRecognizerWhole() {
         let engine = SilenceFillingEngine(said: "When can you send the proposal?")
-        let flow = dictate(SpokenAudio.question + noisyRoom(3), to: engine)
-        XCTAssertEqual(flow.lastResult?.text, "When can you send the proposal?")
+        let recording = SpokenAudio.question + noisyRoom(3)
+        _ = dictate(recording, to: engine)
         XCTAssertEqual(engine.received.count, 1)
-        XCTAssertEqual(Array(engine.received[0].prefix(SpokenAudio.question.count)), SpokenAudio.question,
-                       "every word reached the recognizer")
+        XCTAssertEqual(engine.received.first, recording, "every word and the silence after it reached the recognizer")
     }
 
     /// AC #3: the same words, said, are kept — the check is on the sound, not on the words.

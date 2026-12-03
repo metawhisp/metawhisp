@@ -7,8 +7,9 @@ import XCTest
 /// Whisper writes text for any audio, speech or not: over a silent press, a
 /// silent tail or a long pause it wrote a filler the owner never said (the
 /// Russian for "To be continued..." since 2026-08-07; dictionary words and
-/// "Music" before). The cure is not a list of fillers but sending only speech:
-/// no speech, nothing sent; silence before, after and between speech cut away.
+/// "Music" before). A press with no speech at all is not sent. A recording that holds speech goes whole: cutting the
+/// silence around and between speech cut the owner's own words (2026-12-03: a 17.8 s dictation sent as 9.5 s ended
+/// mid-sentence; words per second of his dictations fell from about 1.75 to 1.1 the day the cutting began).
 final class SpeechInRecordingTests: XCTestCase {
 
     private let rate = 16_000
@@ -36,35 +37,32 @@ final class SpeechInRecordingTests: XCTestCase {
         XCTAssertNil(SpeechInRecording.keep(numbered(0.5), windows: []))
     }
 
-    /// The tail the owner held the key over after speaking — the 33 dictations
-    /// that ended in the phrase.
-    func testTheSilenceAfterTheLastSpeechIsCut() {
+    /// A recording that holds speech goes whole: what the classifier calls no speech before, after or between its
+    /// speech windows may be the speaker's own words, and cutting it lost them (2026-12-03).
+    func testARecordingWithSpeechGoesWholeWithItsSilenceAfter() {
         let recording = numbered(6)
         let windows = [window(0, 1, 0.9), window(0.5, 1.5, 0.9), window(1, 2, 0.8), window(1.5, 2.5, 0.9),
                        window(2, 3, 0.7), window(2.5, 3.5, 0.6), window(3, 4, 0.1), window(3.5, 4.5, 0),
                        window(4, 5, 0), window(4.5, 5.5, 0), window(5, 6, 0)]
-        XCTAssertEqual(SpeechInRecording.keep(recording, windows: windows), Array(recording[0 ..< seconds(3.5)]))
+        XCTAssertEqual(SpeechInRecording.keep(recording, windows: windows), recording)
     }
 
-    func testTheSilenceBeforeTheFirstSpeechIsCut() {
+    func testARecordingWithSpeechGoesWholeWithItsSilenceBefore() {
         let recording = numbered(4)
         let windows = [window(0, 1, 0), window(0.5, 1.5, 0.1), window(1, 2, 0.2), window(1.5, 2.5, 0.8),
                        window(2, 3, 0.9), window(2.5, 3.5, 0.9), window(3, 4, 0.9)]
-        XCTAssertEqual(SpeechInRecording.keep(recording, windows: windows), Array(recording[seconds(1.5)...]))
+        XCTAssertEqual(SpeechInRecording.keep(recording, windows: windows), recording)
     }
 
-    /// A pause longer than a second is cut out. The speech on both sides stays
-    /// apart all the same: a window scores speech only when a good part of it is
-    /// speech, so every stretch carries some silence at its edges, and no long
-    /// silence is left for the recognizer to fill.
-    func testAPauseLongerThanASecondIsCutOut() {
+    /// A long pause is not cut out: the classifier scored part of the owner's speech as none, and joining what was
+    /// left garbled his dictation.
+    func testALongPauseIsNotCutOut() {
         let recording = numbered(7)
         let windows = [window(0, 1, 0.9), window(0.5, 1.5, 0.9), window(1, 2, 0.6), window(1.5, 2.5, 0.1),
                        window(2, 3, 0), window(2.5, 3.5, 0), window(3, 4, 0), window(3.5, 4.5, 0),
                        window(4, 5, 0.2), window(4.5, 5.5, 0.7), window(5, 6, 0.9), window(5.5, 6.5, 0.9),
                        window(6, 7, 0.9)]
-        let kept = Array(recording[0 ..< seconds(2)]) + Array(recording[seconds(4.5)...])
-        XCTAssertEqual(SpeechInRecording.keep(recording, windows: windows), kept)
+        XCTAssertEqual(SpeechInRecording.keep(recording, windows: windows), recording)
     }
 
     func testAPauseOfUpToASecondStays() {
@@ -112,24 +110,15 @@ final class SpeechInRecordingTests: XCTestCase {
         XCTAssertNil(SpeechInRecording.speechOnly(SpokenAudio.roomNoise(0.8)))
     }
 
-    /// The key held three seconds after the last word: the words stay, at most
-    /// about a second of the silence goes with them.
-    func testASilentTailAfterSpeechIsCut() throws {
-        let sentence = SpokenAudio.question
-        let recording = sentence + SpokenAudio.roomNoise(3)
-        let kept = try XCTUnwrap(SpeechInRecording.speechOnly(recording))
-        XCTAssertEqual(Array(kept.prefix(sentence.count)), sentence)
-        XCTAssertLessThanOrEqual(kept.count, sentence.count + seconds(1))
+    /// The key held three seconds after the last word: the recording goes whole, words and silence.
+    func testASilentTailAfterSpeechGoesWhole() throws {
+        let recording = SpokenAudio.question + SpokenAudio.roomNoise(3)
+        XCTAssertEqual(SpeechInRecording.speechOnly(recording), recording)
     }
 
-    /// Speech after a long pause is speech too: both sentences reach the
-    /// recognizer, the pause between them does not.
-    func testSpeechOnBothSidesOfALongPauseIsKept() throws {
-        let first = SpokenAudio.question, second = SpokenAudio.statement
-        let recording = first + SpokenAudio.roomNoise(4) + second
-        let kept = try XCTUnwrap(SpeechInRecording.speechOnly(recording))
-        XCTAssertEqual(Array(kept.prefix(first.count)), first)
-        XCTAssertEqual(Array(kept.suffix(second.count)), second)
-        XCTAssertLessThanOrEqual(kept.count, first.count + second.count + seconds(2))
+    /// Speech on both sides of a long pause: the whole recording, pause included, reaches the recognizer.
+    func testSpeechOnBothSidesOfALongPauseGoesWhole() throws {
+        let recording = SpokenAudio.question + SpokenAudio.roomNoise(4) + SpokenAudio.statement
+        XCTAssertEqual(SpeechInRecording.speechOnly(recording), recording)
     }
 }

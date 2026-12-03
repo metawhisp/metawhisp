@@ -2,17 +2,14 @@ import AVFoundation
 import Foundation
 import SoundAnalysis
 
-/// What of a recording is speech — and so what may reach the recognizer (TASK-7).
+/// Whether a recording holds speech — and so whether it may reach the recognizer (TASK-7).
 ///
-/// Whisper writes text for any audio, speech or not. Over a press with nothing
-/// said, over the quiet tail of a key held after the last word, over a long
-/// pause, it writes the filler it learned for audio without a voice: in one
-/// language a "to be continued" outro, in another "music", or the words of its
-/// prompt. Lists of those fillers chase one at a time and never end. So the
-/// recognizer is given speech only: a recording without speech is not sent at
-/// all, and the silence before the first speech, after the last and in pauses
-/// longer than `longestPause` is cut away — the same shape as dictation tools
-/// that run a voice-activity detector before Whisper.
+/// Whisper writes text for any audio, speech or not: over a press with nothing said it writes the filler it learned
+/// for audio without a voice (in one language a "to be continued" outro, in another "music"). A recording in which no
+/// window is speech is therefore not sent at all. A recording that holds speech goes whole. Cutting the silence before,
+/// after and between its speech windows cut the owner's own words on his microphone (2026-12-03: a 17.8 s dictation
+/// sent as 9.5 s ended mid-sentence, another sent 4 s of 12.4 s; words per second of his dictations fell from about
+/// 1.75 to 1.1 from the day the cutting began), so nothing inside a spoken recording is cut.
 ///
 /// The detector is macOS's own sound classifier and its "speech" label: it
 /// judges the sound, not the words, so it works for every language, and it
@@ -31,15 +28,11 @@ enum SpeechInRecording {
     /// A window at or above this holds speech. Low on purpose: a real word lost
     /// costs more than a little silence sent.
     static let threshold = 0.3
-    /// Speech windows at most this many seconds apart are one stretch, the pause between them kept; a longer pause
-    /// is cut out.
-    static let longestPause = 1.0
     static let windowSeconds = 1.0
     static let overlap = 0.5
 
-    /// The recording without what holds no speech, or nil when nothing in it is
-    /// speech. When the classifier cannot run, the recording goes whole, as it
-    /// did before this check existed: a lost dictation is worse than a filler.
+    /// The recording, whole, when any of it is speech; nil when none of it is. When the classifier cannot run, the
+    /// recording goes whole, as it did before this check existed: a lost dictation is worse than a filler.
     static func speechOnly(_ samples: [Float], sampleRate: Double = 16_000) -> [Float]? {
         do {
             return keep(samples, windows: try windows(of: samples, sampleRate: sampleRate), sampleRate: sampleRate)
@@ -50,32 +43,10 @@ enum SpeechInRecording {
         }
     }
 
-    /// The cutting rules, apart from the classifier. Windows may reach past the
-    /// end of the recording; what is kept never does.
+    /// The rule, apart from the classifier: the whole recording when any window is speech, nil when none is.
     static func keep(_ samples: [Float], windows: [Window], sampleRate: Double = 16_000) -> [Float]? {
-        let speech = windows.filter { $0.speech >= threshold }.sorted { $0.start < $1.start }
-        guard !speech.isEmpty else { return nil }
-
-        // Stretches of speech: windows that overlap or stand at most `longestPause` apart are one stretch.
-        var stretches: [(start: Double, end: Double)] = []
-        for window in speech {
-            if let last = stretches.last, window.start - last.end <= longestPause {
-                stretches[stretches.count - 1].end = max(last.end, window.end)
-            } else {
-                stretches.append((window.start, window.end))
-            }
-        }
-
-        // The pauses between stretches are cut out. A window scores speech only when a good part of it is speech, so
-        // each stretch carries about half a second of silence at either edge: speech on both sides of a cut stays
-        // apart by about a second, as it does when a voice-activity detector keeps a margin around each word.
-        func index(_ seconds: Double) -> Int { min(samples.count, max(0, Int((seconds * sampleRate).rounded()))) }
-        var kept: [Float] = []
-        for stretch in stretches {
-            let from = index(stretch.start), to = index(stretch.end)
-            if from < to { kept += samples[from ..< to] }
-        }
-        return kept.isEmpty ? nil : kept
+        guard !samples.isEmpty, windows.contains(where: { $0.speech >= threshold }) else { return nil }
+        return samples
     }
 
     /// The classifier's speech score for every window of the recording. The

@@ -248,9 +248,9 @@ final class PracticeRecorderTests: XCTestCase {
         XCTAssertEqual(engine.billed, [], "nothing was sent")
     }
 
-    /// TASK-7: only the speech of a practice reaches the recognizer, so the quiet after the sentence gets no ending
-    /// that was never said.
-    func testAPracticeHeldPastTheLastWordGetsNoUnsaidEnding() {
+    /// A practice held past its last word reaches the recognizer whole, as a dictation does (owner, 2026-12-03:
+    /// cutting the silence cut his words; TASK-7).
+    func testAPracticeHeldPastTheLastWordReachesTheRecognizerWhole() {
         let filling = SilenceFillingEngine(said: "When can you send the proposal?")
         let microphone = FakeMicrophone()
         microphone.recording = SpokenAudio.question + SpokenAudio.roomNoise(3).map { $0 * 3 }
@@ -263,7 +263,8 @@ final class PracticeRecorderTests: XCTestCase {
         while practice.phase == .transcribing, Date() < deadline {
             RunLoop.main.run(until: Date().addingTimeInterval(0.01))
         }
-        XCTAssertEqual(practice.phase, .result("When can you send the proposal?"))
+        XCTAssertEqual(filling.received.count, 1)
+        XCTAssertEqual(filling.received.first, microphone.recording, "the whole practice reached the recognizer")
         practice.end()
     }
 

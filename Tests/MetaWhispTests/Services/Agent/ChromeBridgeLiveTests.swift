@@ -911,6 +911,10 @@ final class ChromeFixtures {
     private var listener: Task<Void, Never>?
     private var sessions: Set<String> = []
     private(set) var served: [URL] = []
+    /// The requests the fixtures answered themselves: their answers go through the same connection as the app's
+    /// messages, so a test that counts what the app sent leaves these out. Chrome asks for a page's favicon after the
+    /// page has loaded, at a time of its own (seen 2026-12-03 in ChromePauseLiveTests, about one run in three).
+    private(set) var answered: Set<String> = []
     private(set) var blocked: [String] = []
 
     init(connection: CDPConnection) {
@@ -940,6 +944,7 @@ final class ChromeFixtures {
                 if let url, url.host?.lowercased().hasSuffix(".test") == true,
                    let response = try? FixtureRouter.response(for: url) {
                     self.served.append(url)
+                    self.answered.insert(requestID)
                     let headers = response.headers.map { CDPValue.object(["name": .string($0.name), "value": .string($0.value)]) }
                     _ = try? await connection.send("Fetch.fulfillRequest", params: [
                         "requestId": .string(requestID), "responseCode": .number(Double(response.status)),
@@ -947,6 +952,7 @@ final class ChromeFixtures {
                     ], sessionID: session)
                 } else {
                     self.blocked.append(address)
+                    self.answered.insert(requestID)
                     _ = try? await connection.send("Fetch.failRequest", params: [
                         "requestId": .string(requestID), "errorReason": "BlockedByClient",
                     ], sessionID: session)
