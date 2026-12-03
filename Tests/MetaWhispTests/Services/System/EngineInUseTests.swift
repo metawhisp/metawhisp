@@ -281,7 +281,7 @@ final class EngineInUseTests: XCTestCase {
         let (flow, kept) = standIn(pro: { pro }, onDevice: LateEngine())
         flow.engineStatusLine = { TranscriptionCoordinator.noModelLoaded }
         dictate(flow, meanwhile: { pro = false })
-        XCTAssertEqual(kept.recordings.map(\.count), [16_000], "the recording itself")
+        XCTAssertEqual(kept.recordings.map(\.count), [SpokenAudio.question.count], "the recording itself")
         XCTAssertEqual(flow.lastError, "Not transcribed — audio saved to /tmp/kept.wav. "
                            + TranscriptionCoordinator.noModelLoaded)
         XCTAssertNil(flow.lastResult)

@@ -16,24 +16,24 @@ final class CalendarAutoStartRetryTests: XCTestCase {
     func testAStillRunningEventIsRetriedAfterTheCooldown() {
         XCTAssertTrue(CalendarAutoStartRetry.shouldRetry(
             attempts: 1, ticksSinceLast: CalendarAutoStartRetry.cooldownTicks,
-            isRecording: false, eventInProgress: true, declined: false))
+            isRecording: false, eventInProgress: true, declined: false, callInFront: true))
     }
 
     func testTheRetryWaitsForTheCooldown() {
         XCTAssertFalse(CalendarAutoStartRetry.shouldRetry(
             attempts: 1, ticksSinceLast: CalendarAutoStartRetry.cooldownTicks - 1,
-            isRecording: false, eventInProgress: true, declined: false),
+            isRecording: false, eventInProgress: true, declined: false, callInFront: true),
             "retrying every tick would reopen the meeting a thousand times")
     }
 
     func testNothingIsRetriedWhileAMeetingIsRecording() {
         XCTAssertFalse(CalendarAutoStartRetry.shouldRetry(
-            attempts: 1, ticksSinceLast: 10_000, isRecording: true, eventInProgress: true, declined: false))
+            attempts: 1, ticksSinceLast: 10_000, isRecording: true, eventInProgress: true, declined: false, callInFront: true))
     }
 
     func testNothingIsRetriedOnceTheEventIsOver() {
         XCTAssertFalse(CalendarAutoStartRetry.shouldRetry(
-            attempts: 1, ticksSinceLast: 10_000, isRecording: false, eventInProgress: false, declined: false))
+            attempts: 1, ticksSinceLast: 10_000, isRecording: false, eventInProgress: false, declined: false, callInFront: true))
     }
 
     /// The ceiling. Three attempts at a meeting that never produces a sound is
@@ -41,11 +41,33 @@ final class CalendarAutoStartRetryTests: XCTestCase {
     func testTheRetriesStopAtTheCeiling() {
         XCTAssertTrue(CalendarAutoStartRetry.shouldRetry(
             attempts: CalendarAutoStartRetry.maxAttempts - 1, ticksSinceLast: 10_000,
-            isRecording: false, eventInProgress: true, declined: false))
+            isRecording: false, eventInProgress: true, declined: false, callInFront: true))
         XCTAssertFalse(CalendarAutoStartRetry.shouldRetry(
             attempts: CalendarAutoStartRetry.maxAttempts, ticksSinceLast: 10_000,
-            isRecording: false, eventInProgress: true, declined: false),
+            isRecording: false, eventInProgress: true, declined: false, callInFront: true),
             "an event that will not record is not worth an endless queue of attempts")
+    }
+}
+
+/// TASK-28, owner 2026-12-01: "try again while the meeting runs — if the window is not active, do not try". A retry
+/// follows an attempt that heard nothing; it is made only while the call's window is in front. An event that never
+/// ran (its attempt was given back) is a first start, not a retry, and needs no window.
+final class CalendarRetryNeedsTheCallInFrontTests: XCTestCase {
+
+    func testARetryNeedsTheCallWindowInFront() {
+        XCTAssertFalse(CalendarAutoStartRetry.shouldRetry(
+            attempts: 1, ticksSinceLast: CalendarAutoStartRetry.cooldownTicks,
+            isRecording: false, eventInProgress: true, declined: false, callInFront: false),
+            "no call window in front: the person is not in the call yet")
+        XCTAssertTrue(CalendarAutoStartRetry.shouldRetry(
+            attempts: 1, ticksSinceLast: CalendarAutoStartRetry.cooldownTicks,
+            isRecording: false, eventInProgress: true, declined: false, callInFront: true))
+    }
+
+    func testAnEventThatNeverRanStartsWithoutAWindow() {
+        XCTAssertTrue(CalendarAutoStartRetry.shouldRetry(
+            attempts: 0, ticksSinceLast: CalendarAutoStartRetry.cooldownTicks,
+            isRecording: false, eventInProgress: true, declined: false, callInFront: false))
     }
 }
 
@@ -65,7 +87,7 @@ final class CalendarRetryRespectsARefusalTests: XCTestCase {
     func testAnEventTheUserTurnedOffIsNeverRetried() {
         XCTAssertFalse(CalendarAutoStartRetry.shouldRetry(
             attempts: 1, ticksSinceLast: 10_000, isRecording: false,
-            eventInProgress: true, declined: true),
+            eventInProgress: true, declined: true, callInFront: true),
             "the person stopped it by hand — that is the end of the conversation")
     }
 
@@ -74,7 +96,7 @@ final class CalendarRetryRespectsARefusalTests: XCTestCase {
     func testAnAutomaticFailureIsStillRetried() {
         XCTAssertTrue(CalendarAutoStartRetry.shouldRetry(
             attempts: 1, ticksSinceLast: CalendarAutoStartRetry.cooldownTicks,
-            isRecording: false, eventInProgress: true, declined: false))
+            isRecording: false, eventInProgress: true, declined: false, callInFront: true))
     }
 }
 

@@ -2238,6 +2238,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // The app's own end: the window left in front (a tab open after the
         // call) must not record itself again 14 s later (2026-11-04 13:16).
         if outcome == .ended { MeetingAutoStartGate.shared.endedByApp() }
+        // TASK-28 — whether the app started this recording, read before the flag is cleared below.
+        let startedByApp = didAutoStartRecording
         // Reset auto-detect flag — any follow-up manual recording starts from a clean slate.
         // Without this a subsequent manual recording would be auto-stopped on the next call-end event.
         didAutoStartRecording = false
@@ -2283,6 +2285,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         guard micSamples.count + sysSamples.count > 16000 else { // > 1 second total
             NSLog("[MetaWhisp] Meeting recording too short, discarding")
+            leaseTracker.meetingTranscriptionFinished()
+            return
+        }
+        // TASK-28 — a recording the app started that heard nothing is not saved: no empty meeting, no recap, and
+        // its event is not marked recorded, so it may be tried again while its call is in front.
+        if EmptyMeetingRule.shouldDiscard(autoStarted: startedByApp, peakRMS: capture.peakRMS) {
+            NSLog("[MetaWhisp] Meeting heard nothing (loudest %.4f < %.4f RMS) — not saved; its event may be tried again",
+                  capture.peakRMS, MeetingRecorder.silenceRMSThreshold)
+            reportMicOutageIfAny(capture, discarded: true)
             leaseTracker.meetingTranscriptionFinished()
             return
         }
@@ -3270,8 +3281,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 let bundleID = frontApp.bundleIdentifier ?? ""
                 let appName = frontApp.localizedName ?? ""
                 let title = self.frontmostWindowTitle(pid: frontApp.processIdentifier) ?? ""
+                // TASK-28 — the front tab's address names a call that a browser's title hides.
+                let page = await BrowserTabAddress.read(pid: frontApp.processIdentifier, bundleID: bundleID)
                 let callName = SystemAudioCaptureService.detectCallContext(
-                    bundleID: bundleID, appName: appName, windowTitle: title
+                    bundleID: bundleID, appName: appName, windowTitle: title, pageURL: page.url
                 )
 
                 // Calendar STRONG signal: any non-allday event that has just
@@ -3309,7 +3322,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     calendarEventNow: calendarEvent,
                     calendarEventInProgress: calendarRunning,
                     isRecording: self.meetingRecorder.isRecording || self.meetingRecorder.isStarting,
-                    practiceHoldsCapture: self.captureArbiter.refusal != nil
+                    practiceHoldsCapture: self.captureArbiter.refusal != nil,
+                    // TASK-28 — a page that could not be read is not "no call in front".
+                    callObserved: callName != nil || page != .unknown
                 )
 
                 // ITER-028.2 (2026-05-06) — back-to-back transition detection

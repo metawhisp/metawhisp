@@ -51,7 +51,7 @@ final class MeetingAutoStartGate {
     static let heldCallRelease: TimeInterval = 30 * 60
 
     /// User explicit spec — 10 sec of a sustained call window in front.
-    private let sustainedSecondsRequired: Int = 10
+    static let sustainedSecondsRequired = 10
 
     /// Counter for "call window frontmost, sustained" — reset on any drop.
     private var frontStreak: Int = 0
@@ -227,13 +227,20 @@ final class MeetingAutoStartGate {
         calendarEventNow: (id: String, title: String)?,
         calendarEventInProgress: (id: String, title: String)?,
         isRecording: Bool,
-        practiceHoldsCapture: Bool
+        practiceHoldsCapture: Bool,
+        callObserved: Bool = true
     ) -> Decision {
         // The cooldown is time spent NOT recording. Counting through a meeting
         // made the wait expire while it ran, so a stop was followed instantly
         // by the next attempt.
         if isRecording { ticksSinceCalendarAttempt = 0 } else { ticksSinceCalendarAttempt += 1 }
-        noteWhatIsInFront(callName, app: callApp, isRecording: isRecording, eventInProgress: calendarEventInProgress?.id)
+        // TASK-28 (Codex review, round 2) — a tick whose call window could not
+        // be read is not "the call left front": what is held stays held, and
+        // the window streak below neither grows nor starts over.
+        let unknown = callName == nil && !callObserved
+        if !unknown {
+            noteWhatIsInFront(callName, app: callApp, isRecording: isRecording, eventInProgress: calendarEventInProgress?.id)
+        }
 
         // Every proposal now would be refused. Three refused countdowns used
         // to spend all of an event's attempts, and it never started after the
@@ -258,12 +265,16 @@ final class MeetingAutoStartGate {
                                               ticksSinceLast: ticksSinceCalendarAttempt,
                                               isRecording: isRecording,
                                               eventInProgress: true,
-                                              declined: declinedEvents.contains(ev.id)) {
+                                              declined: declinedEvents.contains(ev.id),
+                                              callInFront: callName != nil) {
             noteCalendarAttempt(ev.id)
             NSLog("[AutoStartGate] retrying %@ — attempt %d of %d, nothing is recording",
                   ev.title, calendarAttempts[ev.id] ?? 0, CalendarAutoStartRetry.maxAttempts)
             return .calendarReady(name: ev.title, eventID: ev.id)
         }
+
+        // Not known what is in front → nothing changes.
+        if unknown { return .idle }
 
         // No call window in front → idle, and the streak starts over.
         guard let name = callName else {
@@ -289,14 +300,14 @@ final class MeetingAutoStartGate {
 
         frontStreak += 1
 
-        if frontStreak >= sustainedSecondsRequired {
+        if frontStreak >= Self.sustainedSecondsRequired {
             let finalName = name
             frontStreak = 0
             currentCallName = nil
             return .fallbackReady(name: finalName)
         }
 
-        return .tracking(name: name, secondsLeft: max(0, sustainedSecondsRequired - frontStreak))
+        return .tracking(name: name, secondsLeft: max(0, Self.sustainedSecondsRequired - frontStreak))
     }
 
     /// Keeps what a stop by hand needs: which calls were in front and when, and

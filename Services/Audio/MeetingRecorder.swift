@@ -20,9 +20,15 @@ final class MeetingRecorder: ObservableObject {
         // Peak since the post-start sniff began. The sniff used to read the
         // latest buffer once every five seconds and could miss every audible
         // moment in between; a latch cannot (review round twelve).
-        didSet { sniffPeakRMS = max(sniffPeakRMS, rawRMSLevel) }
+        didSet {
+            sniffPeakRMS = max(sniffPeakRMS, rawRMSLevel)
+            recordingPeakRMS = max(recordingPeakRMS, rawRMSLevel)
+        }
     }
     private(set) var sniffPeakRMS: Float = 0
+    /// TASK-28 — the loudest moment of the whole recording, on the scale the silence guard reads: below
+    /// `silenceRMSThreshold` nothing was heard (`EmptyMeetingRule`). Started over with each recording.
+    private(set) var recordingPeakRMS: Float = 0
     func markSniffStart() { sniffPeakRMS = 0 }
     @Published var audioBars: [Float] = Array(repeating: 0, count: 24)
     @Published var lastError: String?
@@ -280,6 +286,8 @@ final class MeetingRecorder: ObservableObject {
         /// System samples the stream delivered, without the leading silence
         /// placed to line a late channel up (ITER-083).
         var systemDelivered: Int = 0
+        /// TASK-28 — the loudest moment of the recording (`rawRMSLevel`'s scale).
+        var peakRMS: Float = 0
 
         /// ITER-083 — what was really heard: the mic tap's own samples and
         /// the system stream's, without the silence either timeline is padded
@@ -419,6 +427,7 @@ final class MeetingRecorder: ObservableObject {
         forgetOutcome()
         micOnlyMode = false
         systemAudioDown = false
+        recordingPeakRMS = 0
         isStarting = true
         isManualMode = manualMode
         startGeneration += 1
@@ -702,6 +711,7 @@ final class MeetingRecorder: ObservableObject {
         let sysSamples = systemAudio.stop()
         NSLog("[MeetingRecorder] recorded %.0fs wall-clock (%@ mode)", recordingStartedAt.map { Date().timeIntervalSince($0) } ?? 0, isManualMode ? "manual" : "auto")
 
+        let peak = recordingPeakRMS
         isRecording = false
         isStarting = false
         audioLevel = 0
@@ -719,7 +729,8 @@ final class MeetingRecorder: ObservableObject {
                        outageSeconds: outageSeconds, micDownAtStop: micDownAtStop,
                        micUnavailable: micUnavailable, micZeroRunSeconds: micZeroRunSeconds,
                        micAudioAtStop: micAudioAtStop, generation: liveGeneration,
-                       systemDelivered: max(0, sysSamples.count - systemAudio.placedLeadingSilence))
+                       systemDelivered: max(0, sysSamples.count - systemAudio.placedLeadingSilence),
+                       peakRMS: peak)
     }
 
     // MARK: - Mic recovery

@@ -117,6 +117,9 @@ final class TranscriptionCoordinator: ObservableObject {
     /// pass their own, so nothing is written to a real folder.
     var saveRecoveryAudio: @MainActor ([Float]) -> URL? = { TranscriptionCoordinator.saveSamplesAsWav($0) }
 
+    /// The speech in a recording, nil when it holds none (TASK-7); tests may hold the answer.
+    var speechIn: @Sendable ([Float]) async -> [Float]? = { await TranscriptionCoordinator.speech(in: $0) }
+
     /// Source label for history items (set when switching audio source).
     var audioSourceLabel: String = "microphone"
 
@@ -683,6 +686,27 @@ final class TranscriptionCoordinator: ObservableObject {
             NSLog("[Coordinator] 🎤 voice question closed before transcription — audio dropped")
             return
         }
+        // TASK-7 — only speech reaches the recognizer. Whisper writes a filler for audio without a voice: a press with
+        // nothing said came back as a whole sentence never spoken, a key held after the last word as an ending. A
+        // recording without speech is not sent, and ends as quietly as one too quiet to hear; the Recovery folder
+        // still gets the recording as it was made.
+        let found = await speechIn(samples)
+        // Closed with Esc while its speech was looked for: the closing freed the coordinator, which may be recording
+        // the next question by now — nothing of this one is sent, and the stage is left alone.
+        if isClosed(question) {
+            NSLog("[Coordinator] 🎤 voice question closed while its speech was looked for — audio dropped")
+            return
+        }
+        guard let speech = found else {
+            NSLog("[Coordinator] no speech in the recording (%.1fs) — nothing sent", Double(samples.count) / 16_000)
+            abortVoiceQuestion(question, reason: "No speech heard.", retryByVoice: true)
+            stage = .idle
+            return
+        }
+        if speech.count != samples.count {
+            NSLog("[Coordinator] ✂️ sending %.1fs of speech of a %.1fs recording",
+                  Double(speech.count) / 16_000, Double(samples.count) / 16_000)
+        }
         // A4 — the engine in use once it can transcribe. Pro ending during the
         // recording leaves cloud out of reach while the on-device engine is
         // still being made, loaded or downloaded: the recording waits for it
@@ -722,7 +746,7 @@ final class TranscriptionCoordinator: ObservableObject {
             // CorrectionDictionary.apply below; feeding them to the decoder made
             // Whisper echo them back verbatim on silence (2026-08-06).
             let promptWords = TranscriptionLanguageResolver.enginePromptWords(language: lang)
-            let result = try await currentEngine.transcribe(audioSamples: samples, language: lang, promptWords: promptWords)
+            let result = try await currentEngine.transcribe(audioSamples: speech, language: lang, promptWords: promptWords)
             // Closed with Esc while it was transcribed: nothing of it is kept —
             // not the clipboard, not the history, not an answer (ITER-079).
             if isClosed(question) {
@@ -877,6 +901,8 @@ final class TranscriptionCoordinator: ObservableObject {
                 NSLog("[Coordinator] history %@ (translatedTo=%@, %d chars)", item == nil ? "NOT saved" : "saved", shouldTranslate ? settings.translateTo : "-", finalText.count)
                 NSLog("[Coordinator] History save: %@", item == nil ? "SKIPPED (store degraded or save failed)" : "OK")
                 item?.processedText = (finalText == result.text) ? nil : finalText
+                // The Library and the statistics count what was recorded, not only the speech that was sent (TASK-7).
+                item?.audioDuration = Double(samples.count) / 16_000
                 item?.translatedTo = shouldTranslate ? settings.translateTo : nil
                 item?.modelName = settings.selectedModel
                 item?.source = audioSourceLabel
@@ -1031,6 +1057,11 @@ final class TranscriptionCoordinator: ObservableObject {
     }
 
     // MARK: - Audio Analysis
+
+    /// The speech in a recording, judged off the main thread (TASK-7); nil when it holds none.
+    nonisolated static func speech(in samples: [Float]) async -> [Float]? {
+        await Task.detached(priority: .userInitiated) { SpeechInRecording.speechOnly(samples) }.value
+    }
 
     /// Calculate RMS energy of audio samples.
     static func calculateRMS(_ samples: [Float]) -> Float {

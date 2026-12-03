@@ -446,7 +446,12 @@ final class SystemAudioCaptureService: NSObject, ObservableObject, AudioSource {
     /// 3. Browser bundles → scan title for "Google Meet" / "Teams" / "Zoom Meeting".
     ///
     /// Implements spec://iterations/ITER-002-call-detection#detection
-    static func detectCallContext(bundleID: String, appName: String, windowTitle: String) -> String? {
+    ///
+    /// TASK-28 — `pageURL` is the address of the page in the browser window's front tab, when it could be read
+    /// (`BrowserTabAddress`). A browser's window title is its own: Dia writes "<Space>: <cut tab title>", so a Meet
+    /// call there showed "<Space>: Meet - abc-d…" and was never seen (owner, 2026-12-01). On Meet's own host the
+    /// address decides — a room is a call, any other Meet page is not; on any other site the title rules apply.
+    static func detectCallContext(bundleID: String, appName: String, windowTitle: String, pageURL: URL?) -> String? {
         // Tier 1: always-call apps.
         if let name = alwaysCallBundleIDs[bundleID] { return name }
 
@@ -465,8 +470,11 @@ final class SystemAudioCaptureService: NSObject, ObservableObject, AudioSource {
             return nil
         }
 
-        // Browser: scan window title for call keywords.
+        // Browser: the tab's address first, where it names a call service's own host; then the window title.
         if BrowserIdentity.isBrowser(bundleID) {
+            if let pageURL, let host = pageURL.host?.lowercased(), host == "meet.google.com" {
+                return isMeetRoom(pageURL) ? "Google Meet" : nil
+            }
             for (kw, name) in callTitleKeywords where windowTitle.localizedCaseInsensitiveContains(kw) {
                 return name
             }
@@ -480,6 +488,21 @@ final class SystemAudioCaptureService: NSObject, ObservableObject, AudioSource {
         }
         return nil
     }
+
+    /// A Meet room's address: one path segment that is a room code, as `xxx-yyyy-zzz`; the start page, "/new",
+    /// "/landing" and anything deeper are not a room.
+    static func isMeetRoom(_ url: URL) -> Bool {
+        let parts = url.path.lowercased().split(separator: "/")
+        guard parts.count == 1 else { return false }
+        let code = String(parts[0])
+        let range = NSRange(code.startIndex..., in: code)
+        return meetRoomPathRegex.firstMatch(in: code, range: range) != nil
+    }
+
+    private static let meetRoomPathRegex: NSRegularExpression = {
+        // swiftlint:disable:next force_try — literal pattern, cannot fail at runtime.
+        try! NSRegularExpression(pattern: #"^[a-z]{3}-[a-z]{3,4}-[a-z]{3}$"#)
+    }()
 
     // MARK: - Errors
 

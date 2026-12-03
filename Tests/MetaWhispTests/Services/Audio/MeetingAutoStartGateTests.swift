@@ -99,14 +99,16 @@ final class MeetingAutoStartGateTests: XCTestCase {
     }
 
     /// The 08:30 case: the first attempt captured nothing and the meeting is
-    /// over, but the event itself is still running. It gets another chance.
+    /// over, but the event itself is still running. It gets another chance
+    /// once the person is in the call — its window in front (TASK-28, owner
+    /// 2026-12-01: "if the window is not active, do not try").
     func testAnEventThatCapturedNothingGetsAnotherChance() {
         let g = gate()
         _ = g.evaluate(callName: nil, calendarEventNow: (id: "E1", title: "Standup"),
                        calendarEventInProgress: (id: "E1", title: "Standup"), isRecording: false, practiceHoldsCapture: false)
         var decision: MeetingAutoStartGate.Decision = .idle
         for _ in 0..<CalendarAutoStartRetry.cooldownTicks {
-            decision = g.evaluate(callName: nil, calendarEventNow: nil,
+            decision = g.evaluate(callName: "Google Meet", callApp: "company.thebrowser.dia", calendarEventNow: nil,
                                   calendarEventInProgress: (id: "E1", title: "Standup"),
                                   isRecording: false, practiceHoldsCapture: false)
         }
@@ -195,14 +197,29 @@ final class GateRespectsAManualStopTests: XCTestCase {
     }
 
     /// And the case the retry exists for still works: nothing recorded, nobody
-    /// refused, the event is still running.
+    /// refused, the event is still running — and, since TASK-28 (owner
+    /// 2026-12-01), the call's window is in front.
     func testAnEventNobodyRefusedIsStillRetried() {
         let g = MeetingAutoStartGate()
         let ev = (id: "E3", title: "Daily")
         _ = g.evaluate(callName: nil, calendarEventNow: ev, calendarEventInProgress: ev, isRecording: false, practiceHoldsCapture: false)
-        guard case .calendarReady = runOut(g, event: ev, ticks: CalendarAutoStartRetry.cooldownTicks) else {
-            return XCTFail("a still-running event nobody stopped must be retried")
+        var last: MeetingAutoStartGate.Decision = .idle
+        for _ in 0..<CalendarAutoStartRetry.cooldownTicks {
+            last = g.evaluate(callName: "Google Meet", callApp: "company.thebrowser.dia", calendarEventNow: nil,
+                              calendarEventInProgress: ev, isRecording: false, practiceHoldsCapture: false)
         }
+        guard case .calendarReady = last else {
+            return XCTFail("a still-running event nobody stopped must be retried while its call is in front")
+        }
+    }
+
+    /// TASK-28 — the pair: the same event with no call window in front is not
+    /// tried again, however long it runs (owner: "if the window is not active, do not try").
+    func testAnEventIsNotRetriedWithoutItsCallInFront() {
+        let g = MeetingAutoStartGate()
+        let ev = (id: "E4", title: "Performance")
+        _ = g.evaluate(callName: nil, calendarEventNow: ev, calendarEventInProgress: ev, isRecording: false, practiceHoldsCapture: false)
+        XCTAssertEqual(runOut(g, event: ev, ticks: CalendarAutoStartRetry.cooldownTicks * 5), .idle)
     }
 }
 
@@ -406,16 +423,20 @@ final class ManualStopReachesTheGateTests: XCTestCase {
 final class GateWaitsForThePracticeTests: XCTestCase {
     private let event = (id: "E1", title: "Standup")
 
+    /// The event's call window, in front. TASK-28 (owner, 2026-12-01): after an attempt that ran, the event is tried
+    /// again only while its call window is in front.
+    private let call = "Google Meet"
+
     private func tick(_ g: MeetingAutoStartGate, now: (id: String, title: String)? = nil,
-                      held: Bool) -> MeetingAutoStartGate.Decision {
-        g.evaluate(callName: nil, calendarEventNow: now, calendarEventInProgress: event,
+                      held: Bool, inFront: String? = nil) -> MeetingAutoStartGate.Decision {
+        g.evaluate(callName: inFront, calendarEventNow: now, calendarEventInProgress: event,
                    isRecording: false, practiceHoldsCapture: held)
     }
 
     /// Ticks until the gate proposes the event; nil when it never does.
-    private func ticksUntilProposed(_ g: MeetingAutoStartGate, within limit: Int) -> Int? {
+    private func ticksUntilProposed(_ g: MeetingAutoStartGate, within limit: Int, inFront: String? = nil) -> Int? {
         for n in 1...limit {
-            if case .calendarReady(_, let id) = tick(g, held: false), id == event.id { return n }
+            if case .calendarReady(_, let id) = tick(g, held: false, inFront: inFront), id == event.id { return n }
         }
         return nil
     }
@@ -437,16 +458,27 @@ final class GateWaitsForThePracticeTests: XCTestCase {
     func testAThirdAttemptRefusedByThePracticeIsGivenBack() {
         let g = MeetingAutoStartGate()
         guard case .calendarReady = tick(g, now: event, held: false) else { return XCTFail("attempt 1, the boundary") }
-        // Attempts 1 and 2 ran and recorded nothing: they count.
-        XCTAssertEqual(ticksUntilProposed(g, within: CalendarAutoStartRetry.cooldownTicks), CalendarAutoStartRetry.cooldownTicks,
-                       "attempt 2")
-        XCTAssertEqual(ticksUntilProposed(g, within: CalendarAutoStartRetry.cooldownTicks), CalendarAutoStartRetry.cooldownTicks,
-                       "attempt 3")
+        // Attempts 1 and 2 ran and recorded nothing: they count. The call window stays in front, so each is tried again.
+        XCTAssertEqual(ticksUntilProposed(g, within: CalendarAutoStartRetry.cooldownTicks, inFront: call),
+                       CalendarAutoStartRetry.cooldownTicks, "attempt 2")
+        XCTAssertEqual(ticksUntilProposed(g, within: CalendarAutoStartRetry.cooldownTicks, inFront: call),
+                       CalendarAutoStartRetry.cooldownTicks, "attempt 3")
         g.refund(eventID: event.id)          // its countdown ended refused: the practice had the microphone
         for n in 0..<(3 * CalendarAutoStartRetry.cooldownTicks) {
-            XCTAssertEqual(tick(g, held: true), .idle, "tick \(n): the practice still has the microphone")
+            XCTAssertEqual(tick(g, held: true, inFront: call), .idle, "tick \(n): the practice still has the microphone")
         }
-        XCTAssertEqual(ticksUntilProposed(g, within: 1), 1, "the practice ended: the same event starts")
+        XCTAssertEqual(ticksUntilProposed(g, within: 1, inFront: call), 1, "the practice ended: the same event starts")
+    }
+
+    /// The owner's rule beside it: with the call window not in front, the attempt given back is not made either.
+    func testAnAttemptGivenBackWaitsForTheCallWindow() {
+        let g = MeetingAutoStartGate()
+        _ = tick(g, now: event, held: false)
+        _ = ticksUntilProposed(g, within: CalendarAutoStartRetry.cooldownTicks, inFront: call)
+        _ = ticksUntilProposed(g, within: CalendarAutoStartRetry.cooldownTicks, inFront: call)
+        g.refund(eventID: event.id)
+        XCTAssertNil(ticksUntilProposed(g, within: 2 * CalendarAutoStartRetry.cooldownTicks), "no call window in front")
+        XCTAssertEqual(ticksUntilProposed(g, within: 1, inFront: call), 1, "the window is in front again")
     }
 
     /// The ceiling still holds for attempts that ran: a refund gives back
@@ -454,11 +486,11 @@ final class GateWaitsForThePracticeTests: XCTestCase {
     func testAttemptsThatRanStillReachTheCeiling() {
         let g = MeetingAutoStartGate()
         _ = tick(g, now: event, held: false)
-        _ = ticksUntilProposed(g, within: CalendarAutoStartRetry.cooldownTicks)
-        _ = ticksUntilProposed(g, within: CalendarAutoStartRetry.cooldownTicks)
-        XCTAssertNil(ticksUntilProposed(g, within: 5 * CalendarAutoStartRetry.cooldownTicks), "three attempts ran")
+        XCTAssertNotNil(ticksUntilProposed(g, within: CalendarAutoStartRetry.cooldownTicks, inFront: call), "attempt 2")
+        XCTAssertNotNil(ticksUntilProposed(g, within: CalendarAutoStartRetry.cooldownTicks, inFront: call), "attempt 3")
+        XCTAssertNil(ticksUntilProposed(g, within: 5 * CalendarAutoStartRetry.cooldownTicks, inFront: call), "three attempts ran")
         g.refund(eventID: "an event never proposed")
-        XCTAssertNil(ticksUntilProposed(g, within: 2 * CalendarAutoStartRetry.cooldownTicks))
+        XCTAssertNil(ticksUntilProposed(g, within: 2 * CalendarAutoStartRetry.cooldownTicks, inFront: call))
     }
 }
 
@@ -573,3 +605,53 @@ final class GateAfterTheAppEndsARecordingTests: XCTestCase {
         }
     }
 }
+
+/// Codex review of TASK-28, round 2: a tick whose call window could not be read — the page's address unknown and
+/// the title naming no call — is not "the call left front". It changes nothing: the stop protection holds and the
+/// window streak neither grows nor starts over.
+@MainActor
+final class UnknownCallObservationTests: XCTestCase {
+
+    private func tick(_ g: MeetingAutoStartGate, _ call: String?, observed: Bool = true) -> MeetingAutoStartGate.Decision {
+        g.evaluate(callName: call, callApp: call == nil ? nil : "company.thebrowser.dia", calendarEventNow: nil,
+                   calendarEventInProgress: nil, isRecording: false, practiceHoldsCapture: false, callObserved: observed)
+    }
+
+    func testAnUnknownTickKeepsTheProtectionAfterTheAppEndedTheRecording() {
+        let g = MeetingAutoStartGate()
+        _ = tick(g, "Google Meet")
+        g.endedByApp()
+        for _ in 0..<5 { XCTAssertEqual(tick(g, nil, observed: false), .idle) }
+        for n in 0..<30 {
+            XCTAssertEqual(tick(g, "Google Meet"), .idle, "tick \(n): the ended call never left front")
+        }
+    }
+
+    /// The pair: a tick that saw no call does let the window go, and the call then starts on its own.
+    func testAConfirmedAbsenceStillReleasesTheProtection() {
+        let g = MeetingAutoStartGate()
+        _ = tick(g, "Google Meet")
+        g.endedByApp()
+        _ = tick(g, nil)
+        let fired = (0..<15).contains { _ in
+            if case .fallbackReady = tick(g, "Google Meet") { return true } else { return false }
+        }
+        XCTAssertTrue(fired)
+    }
+
+    /// Leaving the call for another tab while one read is unknown: the unknown tick does not complete the streak,
+    /// and the next tick, which sees no call, starts it over.
+    func testAnUnknownTickNeitherCompletesNorResetsTheStreak() {
+        let g = MeetingAutoStartGate()
+        for _ in 0..<(MeetingAutoStartGate.sustainedSecondsRequired - 1) { _ = tick(g, "Google Meet") }
+        XCTAssertEqual(tick(g, nil, observed: false), .idle)
+        guard case .fallbackReady = tick(g, "Google Meet") else {
+            return XCTFail("the streak resumes where it was")
+        }
+        for _ in 0..<(MeetingAutoStartGate.sustainedSecondsRequired - 1) { _ = tick(g, "Google Meet") }
+        XCTAssertEqual(tick(g, nil, observed: false), .idle)
+        XCTAssertEqual(tick(g, nil), .idle)
+        XCTAssertNotEqual(tick(g, "Google Meet"), .fallbackReady(name: "Google Meet"), "a seen absence starts it over")
+    }
+}
+

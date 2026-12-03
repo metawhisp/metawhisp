@@ -804,8 +804,9 @@ final class FakeMicrophone: AudioSource {
         Task { @MainActor in reported(answer) }
     }
 
-    /// What `stop` hands back: one second, loud enough to pass the silence checks.
-    var recording: [Float] = Array(repeating: 0.1, count: 16_000)
+    /// What `stop` hands back: a spoken sentence, which passes the silence checks and the speech check (TASK-7) —
+    /// a constant signal is no voice, and only speech reaches the recognizer.
+    var recording: [Float] = SpokenAudio.question
     private(set) var stops = 0
     private(set) var captureSession = 0
 

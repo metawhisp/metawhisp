@@ -739,8 +739,13 @@ mw_release_preflight() {
         mw_fail "Tracked files in the repo have staged changes. Commit or unstage them before a release."
         return 1
     fi
-    if ! "$gate_fn" "$MW_REPO_ROOT" >/dev/null 2>&1; then
-        mw_fail "The regression gate did not pass. Run \`bash scripts/regression.sh\` and fix what it says before a release."
+    # The gate's whole output is kept and its failing lines printed: a refusal that hid them left no failing test to
+    # look at, and a release that the same tree then passed alone could not be explained.
+    local gate_log="$MW_REPO_ROOT/.build/release-gate.log"
+    mkdir -p "$MW_REPO_ROOT/.build"
+    if ! "$gate_fn" "$MW_REPO_ROOT" >"$gate_log" 2>&1; then
+        mw_fail "The regression gate did not pass. Its whole output: $gate_log"
+        grep -E "❌|error: -\[" "$gate_log" | head -20 >&2 || true
         return 1
     fi
 }

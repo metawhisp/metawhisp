@@ -1,3 +1,13 @@
+## Session 2026-11-30 → 12-01 — 1.5.0 released (the computer agent, sends off)
+
+DONE: branch `release/1.5.0` (lane-rel150): prompt pins fixed at the source (8690861, 7f27da9); 3 review P1s fixed red
+first (61eba79, a6b4463, dd8fa1c); English test fixtures (99dab3b); full gate 5,530/0; publish audit clean; bump
+2bd7f57; released 2026-12-01 as v1.5.0 (squash 6ccf839, GitHub Latest, feed 42 items, DMG sha256 b74c398c…);
+installed on the owner's Mac from the DMG. Details: `specs/iterations/PROGRESS.md` → ITER-090 → Release 1.5.0.
+TODO: live matrix on the released app with the owner present at the start (browser scene needs full control);
+TASK-3.10 is held by an earlier session; gate `--update` for the 32 new tests (own word); P2: input during the
+model call, the failed `done` text after "Not finished".
+
 ## Session 2026-11-28 — Computer Agent lane on 1.4.9
 
 Merged the already released 1.4.9 source into `agent/computer` (`fb7b701`); both progress sections survived the

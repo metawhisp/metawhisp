@@ -454,12 +454,16 @@ final class ScreenContextService: ObservableObject {
         }
 
         let windowTitle = getActiveWindowTitle(pid: frontApp.processIdentifier) ?? ""
+        // TASK-28 — the front tab's address names a call that a browser's title hides.
+        let page = await BrowserTabAddress.read(pid: frontApp.processIdentifier, bundleID: bundleID)
         let currentCall = SystemAudioCaptureService.detectCallContext(
             bundleID: bundleID,
             appName: appName,
-            windowTitle: windowTitle
+            windowTitle: windowTitle,
+            pageURL: page.url
         )
-        if noteCallDetection(currentCall) {
+        // A page that could not be read is not "the call ended": nothing changes this time.
+        if currentCall != nil || page != .unknown, noteCallDetection(currentCall) {
             NSLog("[ScreenContext] ⚡️ instant call-context change: %@ (app=%@)",
                   currentCall ?? "nil", appName)
             await MainActor.run { self.onCallContext?(currentCall) }
@@ -643,12 +647,16 @@ final class ScreenContextService: ObservableObject {
         // does NOT stop recording. Only the audio-silence guard (10 min) or
         // max-duration cap or manual STOP can stop. So detection can stay
         // strict (frontmost-only) without sacrificing tab-switch tolerance.
+        // TASK-28 — the front tab's address names a call that a browser's title hides.
+        let page = await BrowserTabAddress.read(pid: frontApp.processIdentifier, bundleID: bundleID)
         let currentCall = SystemAudioCaptureService.detectCallContext(
             bundleID: bundleID,
             appName: appName,
-            windowTitle: windowTitle
+            windowTitle: windowTitle,
+            pageURL: page.url
         )
-        if noteCallDetection(currentCall) {
+        // A page that could not be read is not "the call ended": nothing changes this time.
+        if currentCall != nil || page != .unknown, noteCallDetection(currentCall) {
             NSLog("[ScreenContext] Call context changed: %@", currentCall ?? "nil")
             onCallContext?(currentCall)
         }

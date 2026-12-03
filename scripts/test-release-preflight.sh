@@ -82,6 +82,20 @@ echo "Preflight refuses a failing gate"
 init failing_gate
 expect "a clean tree but a failing gate is refused" FAIL "$WORK/failing_gate" gate_false
 
+echo "A refused gate leaves its whole output and names what failed"
+gate_false_saying() { echo "  ❌ SomeSuite.testSomething failed"; echo "a line the gate printed"; return 1; }
+init failing_gate_log
+CASES=$((CASES + 1))
+MW_REPO_ROOT="$WORK/failing_gate_log" out=$(mw_release_preflight gate_false_saying 2>&1) && got=PASS || got=FAIL
+kept="$WORK/failing_gate_log/.build/release-gate.log"
+if [ "$got" = FAIL ] && grep -q "SomeSuite.testSomething" <<<"$out" && grep -q "a line the gate printed" "$kept" 2>/dev/null; then
+    echo "  ✓ the failing test is printed and the gate's output is kept"
+else
+    echo "  ✗ a refused gate hid what failed (said $got)"
+    echo "$out" | sed 's/^/      /'
+    BROKEN=1
+fi
+
 echo
 if [ "$BROKEN" = "0" ]; then
     echo "preflight checks: $CASES cases, all as they must be"

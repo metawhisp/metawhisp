@@ -232,6 +232,62 @@ final class PracticeRecorderTests: XCTestCase {
         XCTAssertEqual(engine.billed, [], "nothing was sent")
     }
 
+    /// TASK-7: a press with nothing said, over a room loud enough to pass the level checks, sends nothing — the
+    /// recognizer would write a filler for it.
+    func testAPressWithNothingSaidIsNoSpeechAndSendsNothing() {
+        let microphone = FakeMicrophone()
+        microphone.recording = SpokenAudio.roomNoise(2).map { $0 * 3 }
+        let practice = practice(microphone)
+        practice.toggle()
+        practice.toggle()
+        let deadline = Date().addingTimeInterval(3)
+        while practice.phase == .transcribing, Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertEqual(practice.phase, .noSpeech)
+        XCTAssertEqual(engine.billed, [], "nothing was sent")
+    }
+
+    /// TASK-7: only the speech of a practice reaches the recognizer, so the quiet after the sentence gets no ending
+    /// that was never said.
+    func testAPracticeHeldPastTheLastWordGetsNoUnsaidEnding() {
+        let filling = SilenceFillingEngine(said: "When can you send the proposal?")
+        let microphone = FakeMicrophone()
+        microphone.recording = SpokenAudio.question + SpokenAudio.roomNoise(3).map { $0 * 3 }
+        let practice = PracticeRecorder(microphone: microphone, engine: { filling }, arbiter: capture,
+                                        language: { nil })
+        practice.begin()
+        practice.toggle()
+        practice.toggle()
+        let deadline = Date().addingTimeInterval(3)
+        while practice.phase == .transcribing, Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertEqual(practice.phase, .result("When can you send the proposal?"))
+        practice.end()
+    }
+
+    /// Codex review P2: a screen dropped while its speech is looked for sends nothing once speech is found — the
+    /// recognizer is not asked for a practice that is gone.
+    func testAPracticeDroppedWhileItsSpeechIsLookedForSendsNothing() {
+        let check = HeldSpeechCheck()
+        var practice: PracticeRecorder? = PracticeRecorder(microphone: FakeMicrophone(), engine: { [engine] in engine },
+                                                           arbiter: capture, language: { nil }, speechIn: check.check)
+        practice?.begin()
+        practice?.toggle()
+        practice?.toggle()
+        let deadline = Date().addingTimeInterval(2)
+        while !check.isWaiting, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        XCTAssertTrue(check.isWaiting, "the check is under way")
+        weak var gone = practice
+        practice = nil
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertNil(gone, "the check keeps no practice alive")
+        check.answer(SpokenAudio.question)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertEqual(engine.billed, [], "nothing was sent")
+    }
+
     func testADeadMicrophoneSaysSo() {
         let microphone = FakeMicrophone()
         microphone.recording = Array(repeating: 0, count: 16_000)

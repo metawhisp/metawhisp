@@ -219,8 +219,16 @@ Owner, 2026-11-30: the Mac side of task sync does not ship in 1.5.0 (it waits fo
 - [ ] R5 signed build and live matrix. The signed candidate (f6917ad) is installed with Developer ID; nothing ran
   yet. Paused 2026-12-01 00:10: browsers are read-only for the screen tools, Claude cannot be granted, and the
   owner's answer brings Claude to the front, so the browser scene needs the owner present for full control. Firefox
-  is not installed. The app installed before was a leftover trial build, not the notarized 1.4.9.
-- [ ] R6 release.
+  is not installed. The app installed before was a leftover trial build, not the notarized 1.4.9. Owner,
+  2026-12-01 06:10: release without it. The live matrix is still open, now against the released 1.5.0.
+- [x] R6 release, 2026-12-01. Bump 2bd7f57; publish audit clean on it; `release.sh` 06:13–06:42 (gate inside,
+  build, notarization Accepted, staple, smoke). DMG sha256 b74c398c…, 23,143,466 bytes: `spctl` Notarized
+  Developer ID, `stapler validate`, Ed25519 verified against SUPublicEDKey (one flipped bit rejected), `sign_update`
+  re-run equal. Squash 6ccf839 on `architecture-phase-1-3`, tag v1.5.0, GitHub release Latest with `MetaWhisp.dmg`
+  and `appcast.xml` (42 items). metawhisp.com/appcast.xml showed 1.5.0 within a minute and equals the published
+  file; the downloaded DMG's sha256 equals the local one. Installed on the owner's Mac from the DMG (the candidate
+  moved to `backup/rel150/replaced/`), stapled, running 1.5.0 and idle. The notes leave out "your input stops it"
+  (P2 above: input during the model call is not seen).
 
 ## ITER-089 — the task tracker agents use (2026-11-26)
 

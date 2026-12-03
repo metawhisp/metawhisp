@@ -35,13 +35,18 @@ enum CalendarAutoStartRetry {
         stopReason == "user-toggle" || stopReason.contains("card-tap")
     }
 
+    /// - Parameter callInFront: a call window is the app in front. TASK-28, owner 2026-12-01: "try again while the meeting
+    ///   runs — if the window is not active, do not try". An attempt that ran and heard nothing is tried again
+    ///   only while the person is in the call; an event that never ran (its attempt given back, `attempts == 0`) is
+    ///   a first start and needs no window.
     static func shouldRetry(attempts: Int, ticksSinceLast: Int,
                             isRecording: Bool, eventInProgress: Bool,
-                            declined: Bool) -> Bool {
+                            declined: Bool, callInFront: Bool) -> Bool {
         !declined
             && eventInProgress
             && !isRecording
             && attempts < maxAttempts
             && ticksSinceLast >= cooldownTicks
+            && (attempts == 0 || callInFront)
     }
 }

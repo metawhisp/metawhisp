@@ -20,19 +20,19 @@ final class CallContextDetectionTests: XCTestCase {
         XCTAssertEqual(
             SystemAudioCaptureService.detectCallContext(
                 bundleID: "us.zoom.xos", appName: "Zoom",
-                windowTitle: "User's Personal Meeting Room"
+                windowTitle: "User's Personal Meeting Room", pageURL: nil
             ), "Zoom"
         )
         XCTAssertEqual(
             SystemAudioCaptureService.detectCallContext(
                 bundleID: "us.zoom.xos", appName: "Zoom",
-                windowTitle: "Zoom Meeting"
+                windowTitle: "Zoom Meeting", pageURL: nil
             ), "Zoom"
         )
         XCTAssertEqual(
             SystemAudioCaptureService.detectCallContext(
                 bundleID: "us.zoom.xos", appName: "Zoom",
-                windowTitle: ""
+                windowTitle: "", pageURL: nil
             ), "Zoom"
         )
     }
@@ -41,13 +41,13 @@ final class CallContextDetectionTests: XCTestCase {
         XCTAssertEqual(
             SystemAudioCaptureService.detectCallContext(
                 bundleID: "com.microsoft.teams2", appName: "Teams",
-                windowTitle: "Daily Standup"
+                windowTitle: "Daily Standup", pageURL: nil
             ), "Teams"
         )
         XCTAssertEqual(
             SystemAudioCaptureService.detectCallContext(
                 bundleID: "com.microsoft.teams", appName: "Teams",
-                windowTitle: ""
+                windowTitle: "", pageURL: nil
             ), "Teams"
         )
     }
@@ -56,7 +56,7 @@ final class CallContextDetectionTests: XCTestCase {
         XCTAssertEqual(
             SystemAudioCaptureService.detectCallContext(
                 bundleID: "com.apple.FaceTime", appName: "FaceTime",
-                windowTitle: "FaceTime"
+                windowTitle: "FaceTime", pageURL: nil
             ), "FaceTime"
         )
     }
@@ -68,7 +68,7 @@ final class CallContextDetectionTests: XCTestCase {
         XCTAssertNil(
             SystemAudioCaptureService.detectCallContext(
                 bundleID: "com.tinyspeck.slackmacgap", appName: "Slack",
-                windowTitle: "MetaWhisp — #general"
+                windowTitle: "MetaWhisp — #general", pageURL: nil
             )
         )
     }
@@ -77,7 +77,7 @@ final class CallContextDetectionTests: XCTestCase {
         XCTAssertEqual(
             SystemAudioCaptureService.detectCallContext(
                 bundleID: "com.tinyspeck.slackmacgap", appName: "Slack",
-                windowTitle: "Huddle in #general"
+                windowTitle: "Huddle in #general", pageURL: nil
             ), "Slack"
         )
     }
@@ -86,7 +86,7 @@ final class CallContextDetectionTests: XCTestCase {
         XCTAssertEqual(
             SystemAudioCaptureService.detectCallContext(
                 bundleID: "com.discord.Discord", appName: "Discord",
-                windowTitle: "Voice Connected — #lounge"
+                windowTitle: "Voice Connected — #lounge", pageURL: nil
             ), "Discord"
         )
     }
@@ -97,7 +97,7 @@ final class CallContextDetectionTests: XCTestCase {
         XCTAssertEqual(
             SystemAudioCaptureService.detectCallContext(
                 bundleID: "com.google.Chrome", appName: "Google Chrome",
-                windowTitle: "meet.google.com/abc-defg-hij"
+                windowTitle: "meet.google.com/abc-defg-hij", pageURL: nil
             ), "Google Meet"
         )
     }
@@ -106,7 +106,7 @@ final class CallContextDetectionTests: XCTestCase {
         XCTAssertEqual(
             SystemAudioCaptureService.detectCallContext(
                 bundleID: "com.google.Chrome", appName: "Google Chrome",
-                windowTitle: "Meet – DAILY STANDUP — Some Notes"
+                windowTitle: "Meet – DAILY STANDUP — Some Notes", pageURL: nil
             ), "Google Meet"
         )
     }
@@ -115,7 +115,7 @@ final class CallContextDetectionTests: XCTestCase {
         XCTAssertEqual(
             SystemAudioCaptureService.detectCallContext(
                 bundleID: "company.thebrowser.Browser", appName: "Arc",
-                windowTitle: "abc-defg-hij"
+                windowTitle: "abc-defg-hij", pageURL: nil
             ), "Google Meet"
         )
     }
@@ -124,7 +124,75 @@ final class CallContextDetectionTests: XCTestCase {
         XCTAssertNil(
             SystemAudioCaptureService.detectCallContext(
                 bundleID: "com.google.Chrome", appName: "Google Chrome",
-                windowTitle: "GitHub - some/repo"
+                windowTitle: "GitHub - some/repo", pageURL: nil
+            )
+        )
+    }
+
+    // MARK: - The tab's address (TASK-28)
+
+    /// Dia titles its window "<Space>: <tab title>" and cuts the tab title, with a plain hyphen after "Meet": the
+    /// owner's call on 2026-12-01 showed "<Space>: Meet - abc-d…" and was never seen. The tab's address names the
+    /// room whatever the title says.
+    func test_dia_cutSpaceTitle_withMeetRoomAddress_detectsGoogleMeet() {
+        XCTAssertEqual(
+            SystemAudioCaptureService.detectCallContext(
+                bundleID: "company.thebrowser.dia", appName: "Dia",
+                windowTitle: "WORK: Meet - abc-d\u{2026}",
+                pageURL: URL(string: "https://meet.google.com/abc-defg-hij?authuser=0")
+            ), "Google Meet"
+        )
+    }
+
+    /// The same title with no address read stays unrecognised: the address, not a looser title rule, is the fix.
+    func test_dia_cutSpaceTitle_withoutAddress_returnsNil() {
+        XCTAssertNil(
+            SystemAudioCaptureService.detectCallContext(
+                bundleID: "company.thebrowser.dia", appName: "Dia",
+                windowTitle: "WORK: Meet - abc-d\u{2026}", pageURL: nil
+            )
+        )
+    }
+
+    /// A Meet room's address is a call in any browser, whatever its window title.
+    func test_meetRoomAddress_anyBrowser_detectsGoogleMeet() {
+        for (bundle, app) in [("com.google.Chrome", "Google Chrome"), ("com.apple.Safari", "Safari"),
+                              ("company.thebrowser.Browser", "Arc")] {
+            XCTAssertEqual(
+                SystemAudioCaptureService.detectCallContext(
+                    bundleID: bundle, appName: app, windowTitle: "Untitled",
+                    pageURL: URL(string: "https://meet.google.com/abc-defg-hij")
+                ), "Google Meet", app
+            )
+        }
+    }
+
+    /// Meet's own pages that are not a room — the start page, a new-meeting link, the landing — start nothing,
+    /// even though their titles say "Google Meet": a known address on Meet's host decides.
+    func test_meetPagesThatAreNotARoom_returnNil() {
+        for address in ["https://meet.google.com/", "https://meet.google.com/landing", "https://meet.google.com/new",
+                        "https://meet.google.com/abc-defg-hij/extra"] {
+            XCTAssertNil(
+                SystemAudioCaptureService.detectCallContext(
+                    bundleID: "com.google.Chrome", appName: "Google Chrome", windowTitle: "Google Meet",
+                    pageURL: URL(string: address)
+                ), address
+            )
+        }
+    }
+
+    /// An address on another site leaves the title rules as they are: a Teams web call still answers by its title.
+    func test_otherSiteAddress_keepsTheTitleRules() {
+        XCTAssertEqual(
+            SystemAudioCaptureService.detectCallContext(
+                bundleID: "com.google.Chrome", appName: "Google Chrome", windowTitle: "Weekly | Microsoft Teams",
+                pageURL: URL(string: "https://teams.microsoft.com/v2/")
+            ), "Teams"
+        )
+        XCTAssertNil(
+            SystemAudioCaptureService.detectCallContext(
+                bundleID: "com.google.Chrome", appName: "Google Chrome", windowTitle: "GitHub - some/repo",
+                pageURL: URL(string: "https://github.com/some/repo")
             )
         )
     }
@@ -135,7 +203,7 @@ final class CallContextDetectionTests: XCTestCase {
         XCTAssertNil(
             SystemAudioCaptureService.detectCallContext(
                 bundleID: "com.example.unknown", appName: "Unknown",
-                windowTitle: "Whatever"
+                windowTitle: "Whatever", pageURL: nil
             )
         )
     }

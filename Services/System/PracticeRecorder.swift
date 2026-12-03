@@ -30,6 +30,8 @@ final class PracticeRecorder: ObservableObject {
     private let microphone: any AudioSource
     private let engine: @MainActor () -> (any TranscriptionEngine)?
     private let language: @MainActor () -> String?
+    /// The speech in a recording, nil when it holds none — dictation's check (TASK-7).
+    private let speechIn: @Sendable ([Float]) async -> [Float]?
     private let arbiter: CaptureArbiter
     /// The attempt in flight; a result for any other is dropped.
     private var attempt = UUID()
@@ -52,11 +54,13 @@ final class PracticeRecorder: ObservableObject {
          arbiter: CaptureArbiter,
          language: @escaping @MainActor () -> String? = {
              TranscriptionLanguageResolver.resolveLanguage(AppSettings.shared.transcriptionLanguage)
-         }) {
+         },
+         speechIn: @escaping @Sendable ([Float]) async -> [Float]? = { await TranscriptionCoordinator.speech(in: $0) }) {
         self.microphone = microphone
         self.engine = engine
         self.arbiter = arbiter
         self.language = language
+        self.speechIn = speechIn
     }
 
     /// The practice screen is up: it takes the microphone, or waits for the
@@ -157,18 +161,27 @@ final class PracticeRecorder: ObservableObject {
         let mine = attempt
         let language = language()
         let rms = TranscriptionCoordinator.calculateRMS(samples)
+        let speechIn = speechIn
         // Weak: a screen that goes away mid-transcription must not be kept
         // alive by it, holding capture and the lease (step-1 review #5).
         transcription = Task { [weak self] in
             let outcome: Phase
-            do {
-                let result = try await engine.transcribe(
-                    audioSamples: samples, language: language,
-                    promptWords: TranscriptionLanguageResolver.enginePromptWords(language: language),
-                    countUsage: false)
-                outcome = Self.outcome(of: result, rms: rms)
-            } catch {
-                outcome = .failed(error.localizedDescription)
+            // TASK-7 — only speech reaches the recognizer, as in a dictation: it writes a filler for audio without a
+            // voice, so a recording without speech is no speech and is not sent.
+            if let speech = await speechIn(samples) {
+                // A screen gone or an attempt dropped while the speech was looked for asks the recognizer nothing.
+                guard self?.attempt == mine else { return }
+                do {
+                    let result = try await engine.transcribe(
+                        audioSamples: speech, language: language,
+                        promptWords: TranscriptionLanguageResolver.enginePromptWords(language: language),
+                        countUsage: false)
+                    outcome = Self.outcome(of: result, rms: rms)
+                } catch {
+                    outcome = .failed(error.localizedDescription)
+                }
+            } else {
+                outcome = .noSpeech
             }
             guard let self, mine == attempt else { return }
             finish(outcome)
