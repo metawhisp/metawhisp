@@ -47,6 +47,10 @@ final class ConversationGrouper {
     /// yet queued on disk: the sweep does not pick them again, and no part
     /// joins them (it would miss the run already under way).
     private var settlingNow: Set<UUID> = []
+    /// TASK-46 46.6 — the call each meeting of this launch was recorded on (`RecordingContext.call`), for as long as
+    /// it can be joined. Not stored: a meeting from before a restart has none, and the name rule decides for it (the
+    /// join window is ten minutes; known limit).
+    private var meetingCalls: [UUID: String] = [:]
     /// ITER-083 — summary rewrites of meetings left "in progress" that ran and
     /// failed, per meeting, this launch; and when one that could not run yet
     /// (no network, a busy service) may be tried again.
@@ -131,7 +135,9 @@ final class ConversationGrouper {
         // an earlier part of its call, still being transcribed, stays settling:
         // the sweep processes the meeting once that part has joined.
         let earlierPartComing = processing != .none
-            && inFlight.contains { $0 != recording && Self.continues(conv, with: $0, now: historyItem.createdAt) }
+            && inFlight.contains {
+                $0 != recording && Self.continues(conv, call: meetingCalls[conv.id], with: $0, now: historyItem.createdAt)
+            }
         if processing != .none, !earlierPartComing { conv.status = "processing" }
         try? ctx.save()
         // ITER-075 step 1 (1.5) — the link is saved where it was written. The
@@ -242,7 +248,9 @@ final class ConversationGrouper {
             if wasStuck, let notBefore = rewriteNotBefore[conv.id], now < notBefore { continue }
             let lastPart = wasStuck ? conv.updatedAt : (conv.finishedAt ?? conv.updatedAt)
             guard now.timeIntervalSince(lastPart) >= Self.meetingJoinWindowSeconds else { continue }
-            if !wasStuck, inFlight.contains(where: { Self.continues(conv, with: $0, now: now) }) { continue }
+            if !wasStuck, inFlight.contains(where: { Self.continues(conv, call: meetingCalls[conv.id], with: $0, now: now) }) {
+                continue
+            }
             settlingNow.insert(conv.id)
             due.append(Processing(id: conv.id, knownTranscript: nil, regenerate: wasStuck, settles: true))
         }
@@ -256,6 +264,7 @@ final class ConversationGrouper {
     /// progress, its summary was rewritten): it is completed now, once.
     func finishSettling(_ id: UUID) {
         settlingNow.remove(id)
+        meetingCalls[id] = nil
         failedRewrites[id] = nil
         rewriteNotBefore[id] = nil
         rewriteWaits[id] = nil
@@ -325,10 +334,10 @@ final class ConversationGrouper {
         }
     }
 
-    /// Whether a recording not yet saved continues this settling meeting. One
+    /// Whether a recording not yet saved continues this settling meeting, recorded on `call`. One
     /// stopped more than `saveHoldSeconds` ago no longer does.
-    static func continues(_ meeting: Conversation, with recording: RecordingContext, now: Date) -> Bool {
-        guard mayResume(meeting, with: recording) else { return false }
+    static func continues(_ meeting: Conversation, call: String?, with recording: RecordingContext, now: Date) -> Bool {
+        guard mayResume(meeting, call: call, with: recording) else { return false }
         if let stopped = recording.stoppedAt, now.timeIntervalSince(stopped) > saveHoldSeconds { return false }
         let meetingEnd = meeting.finishedAt ?? meeting.updatedAt
         let stop = recording.stoppedAt ?? now
@@ -392,6 +401,9 @@ final class ConversationGrouper {
                       meeting.id.uuidString.prefix(8) as CVarArg, callContext ?? "nil")
                 meeting.startedAt = min(meeting.startedAt, start)
                 meeting.finishedAt = max(meeting.finishedAt ?? stop, stop)
+                // TASK-46 46.6 — the first call known for the meeting is kept: a later part on another call is
+                // another meeting (review I46-5c6).
+                if meetingCalls[meeting.id] == nil { meetingCalls[meeting.id] = recording.call }
                 return (meeting, isFinal ? .allParts : .none)
             }
             // Fresh meeting conversation.
@@ -404,6 +416,7 @@ final class ConversationGrouper {
             conv.finishedAt = recording?.stoppedAt ?? time
             conv.callContext = callContext
             if let recording { Self.record(recording, on: conv) }
+            meetingCalls[conv.id] = recording?.call
             ctx.insert(conv)
             // scheduleOnClose moved to caller (`assign`) so we can pass the
             // in-memory transcript through and bypass the cross-context race.
@@ -450,7 +463,7 @@ final class ConversationGrouper {
             sortBy: [SortDescriptor(\.startedAt, order: .reverse)]
         )
         return ((try? ctx.fetch(desc)) ?? []).first { meeting in
-            guard Self.mayResume(meeting, with: recording) else { return false }
+            guard Self.mayResume(meeting, call: meetingCalls[meeting.id], with: recording) else { return false }
             let meetingEnd = meeting.finishedAt ?? meeting.updatedAt
             let gap = max(meeting.startedAt, start).timeIntervalSince(min(meetingEnd, stop))
             return gap <= Self.meetingJoinWindowSeconds && !settlingNow.contains(meeting.id)
@@ -464,11 +477,19 @@ final class ConversationGrouper {
     /// context never resumes a meeting saved before contexts existed — the
     /// meeting would keep no origin and its event could still be guessed.
     /// A save without a snapshot keeps the call-name rule.
-    static func mayResume(_ recent: Conversation, with recording: RecordingContext?) -> Bool {
+    ///
+    /// TASK-46 46.6 — without an event, the call app's name is shared by every
+    /// room behind it ("Google Meet"): when both calls are known, the call
+    /// decides, `recentCall` against the part's (owner D1: another call is a
+    /// new recording), whatever name each went by. Unknown on either side keeps
+    /// the name rule. With an event, the occurrence is the meeting, whichever
+    /// room its call moved to.
+    static func mayResume(_ recent: Conversation, call recentCall: String?, with recording: RecordingContext?) -> Bool {
         guard let recording else { return true }
         guard recent.recordingOrigin != nil, recent.calendarOccurrenceKey == recording.occurrenceKey else { return false }
         // Without an event, the call is all there is to go by.
         if recording.occurrenceKey == nil {
+            if let call = recording.call, let recentCall { return call == recentCall }
             guard let name = recording.callName, recent.callContext == name else { return false }
         }
         return true

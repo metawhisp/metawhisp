@@ -41,9 +41,18 @@ final class MeetingIdentityGuardTests: XCTestCase {
     /// save path is handed that snapshot.
     func testTheStopSnapshotsBeforeItClearsAndEverySaveGetsIt() throws {
         let stop = try body(of: "private func stopMeetingRecording(", in: try appDelegateSource())
-        let snapshot = try XCTUnwrap(stop.range(of: "let recording = currentRecording?.stopped(at: Date(), outcome: outcome)"))
+        let snapshot = try XCTUnwrap(stop.range(of: "let recording = currentRecording?.stopped(at: Date(), outcome: outcome,"))
         let clear = try XCTUnwrap(stop.range(of: "currentRecording = nil"))
         XCTAssertLessThan(snapshot.lowerBound, clear.lowerBound)
+        // TASK-46 46.6 — the call it held, read while the recorder still has this recording's generation.
+        let call = try XCTUnwrap(stop.range(of: "call: callWatch.meetingCall(generation: meetingRecorder.recordingGeneration))"))
+        let recorderStop = try XCTUnwrap(stop.range(of: "meetingRecorder.stop()"))
+        XCTAssertLessThan(snapshot.lowerBound, call.lowerBound)
+        XCTAssertLessThan(call.lowerBound, clear.lowerBound)
+        XCTAssertLessThan(call.lowerBound, recorderStop.lowerBound)
+        // A stop by hand holds this recording's call by its generation, so it too comes before the recorder stops.
+        let hold = try XCTUnwrap(stop.range(of: "callWatch.stoppedByHand(generation: meetingRecorder.recordingGeneration, at: Date())"))
+        XCTAssertLessThan(hold.lowerBound, recorderStop.lowerBound)
         XCTAssertEqual(stop.components(separatedBy: "self.persistMeetingTranscript(").count - 1, 3)
         XCTAssertEqual(stop.components(separatedBy: "recording: recording)").count - 1, 3,
                        "Deepgram, Gemini and the dual-stream save each pass the snapshot")

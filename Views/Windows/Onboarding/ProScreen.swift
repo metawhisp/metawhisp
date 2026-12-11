@@ -1,68 +1,23 @@
 import SwiftUI
 
-/// Screen 4 of 4 — Free or Pro, once, after the first words (US4). Pro is sold by the year (owner 2026-10-24): the
-/// price as the site shows it, arriving as it counts down to $30 (owner 2026-10-25), the eight things Pro adds from one
-/// list, and Free as the second capsule beside Get Pro, never a grey link. Get Pro opens the site's account page and
-/// the onboarding is done. A Pro user is not offered Pro: "You have Pro", and Continue.
+/// Screen 4 of 4 — Free or a plan, once, after the first words (US4). TASK-26 (owner, 2026-12-02): two cards — $5 a
+/// month for cloud dictation, and $15 a month for everything, marked with its trial, 7 days for $1.99 — from one list
+/// (PlanFacts), and Free as the second capsule beside Choose a plan, never a grey link. Choose a plan opens the site's
+/// account page, where both are bought, and the onboarding is done. Every paid feature already open (Full, legacy
+/// Pro): "You have Pro", and Continue. The $5 plan is offered the plans, its own card marked.
 /// The Target window shows the same screen with its own buttons (`Actions`, ITER-085).
 struct ProScreen: View {
-    struct Tile: Equatable {
-        let symbol: String
-        let title: String
-        let detail: String
-    }
-
     enum Offer: Equatable { case plans, youHavePro }
 
-    static let price = "$30"
-    static let per = "a year"
-    static let save = "Save 68%"
-    /// The site's monthly price; a year of it is where the price's count starts.
-    static let monthly = 7.77
-
-    /// The price as it counts (owner 2026-10-25): from a year at the monthly price to the yearly one, in whole dollars
-    /// so the digits keep their width — $93 (12 × $7.77 = $93.24, rounded down, never more) to $30.
-    enum Count {
-        static let from = (monthly * 12).rounded(.down)
-        static let to = 30.0
-
-        static func label(_ dollars: Double) -> String { "$\(Int(dollars.rounded()))" }
-    }
-
-    /// When the header's parts arrive, in seconds after the screen appears: the chip, the price at $93, its count to
-    /// $30, then the saving once the price has landed. Reduce Motion: no count, and all of it at once.
-    struct Reveal: Equatable {
-        let chip: Double
-        let price: Double
-        let count: Double
-        let counting: Double
-        let save: Double
-
-        init(reduceMotion: Bool) {
-            (chip, price, count, counting, save) = reduceMotion ? (0, 0, 0, 0, 0) : (0.12, 0.3, 0.6, 1.2, 1.8)
-        }
-    }
-
-    /// What Pro adds, each line checked against the pricing page and the app's Pro gates (mockup v6 `PRO_F`); screen
-    /// hints and the browser agent are not part of Pro (U1).
-    static let tiles = [
-        Tile(symbol: "cloud", title: "Cloud dictation", detail: "5,400 minutes a month"),
-        Tile(symbol: "sparkles", title: "AI polish", detail: "Clean, Structured and Target"),
-        Tile(symbol: "globe", title: "Translation", detail: "Into 11 languages, by voice or selection"),
-        Tile(symbol: "bubble.left", title: "MetaChat", detail: "Ask about your notes and meetings"),
-        Tile(symbol: "video", title: "Meeting notes", detail: "Summaries, tasks and memories"),
-        Tile(symbol: "sun.max", title: "Day and week summaries", detail: "A short recap of each day and week"),
-        Tile(symbol: "magnifyingglass", title: "Search by meaning", detail: "Find what you said, not just the words"),
-        Tile(symbol: "waveform", title: "Natural voices", detail: "Spoken answers in a natural voice"),
-    ]
     static let free = "Continue with Free"
     /// The width of each capsule in the pair.
     static let pairWidth: CGFloat = 210
-    static let getPro = "Get Pro"
+    static let getPro = "Choose a plan"
+    static let yourPlan = "Your plan"
     static let youHavePro = "You have Pro"
     static let proceed = "Continue"
 
-    static func offer(isPro: Bool) -> Offer { isPro ? .youHavePro : .plans }
+    static func offer(plan: LicensePlan) -> Offer { plan.fullAccess ? .youHavePro : .plans }
 
     /// What the screen's buttons do: the onboarding's flow, or the Target window's.
     struct Actions {
@@ -79,13 +34,11 @@ struct ProScreen: View {
     /// The browser did not open the account page: the link is shown, with Copy.
     let accountLinkShown: Bool
     @ObservedObject var license: LicenseService
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// How much of the header has arrived: the chip, the price, the saving (`Reveal`).
-    @State private var shown = 0
-    @State private var dollars = Count.from
+    /// The cards arrive together, after the screen.
+    @State private var shown = false
 
     var body: some View {
-        switch Self.offer(isPro: license.isPro) {
+        switch Self.offer(plan: license.licensePlan) {
         case .plans: plans
         case .youHavePro: youHavePro
         }
@@ -94,39 +47,19 @@ struct ProScreen: View {
     private var plans: some View {
         OnboardingPage {
             VStack(spacing: 0) {
-                VStack(spacing: 6) {
-                    Text("PRO")
-                        .font(.system(size: 11, weight: .bold))
-                        .tracking(0.66)
-                        .foregroundStyle(MW.textPrimary)
-                        .padding(.horizontal, 10)
-                        .frame(height: 22)
-                        .background(Capsule().fill(Color.primary.opacity(0.16)))
-                        .modifier(Arrival(shown: shown > 0))
-                    HStack(spacing: 10) {
-                        CountingPrice(dollars: dollars)
-                        Text(Self.per).font(.system(size: 17, weight: .medium)).foregroundStyle(Color.primary.opacity(0.86))
-                        Text(Self.save)
-                            .font(.system(size: 12.5, weight: .bold))
-                            .foregroundStyle(Color(red: 0.02, green: 0.17, blue: 0.07))
-                            .padding(.horizontal, 10)
-                            .frame(height: 24)
-                            .background(Capsule().fill(Color(red: 0.19, green: 0.82, blue: 0.35)))
-                            // Its room is kept while it waits, so nothing moves when it pops in.
-                            .scaleEffect(shown > 2 || reduceMotion ? 1 : 0.6)
-                            .opacity(shown > 2 ? 1 : 0)
-                    }
-                    .modifier(Arrival(shown: shown > 1))
+                HStack(alignment: .top, spacing: 12) {
+                    PlanCard(plan: PlanFacts.transcription, mark: license.licensePlan == .transcription ? Self.yourPlan : nil, highlighted: false)
+                    PlanCard(plan: PlanFacts.full, mark: PlanFacts.trial, highlighted: true)
                 }
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-                    ForEach(Self.tiles, id: \.title) { ProTileView(tile: $0) }
-                }
+                // As tall as their words, the taller card setting both: the stage offers all its height, and the
+                // cards took it, empty below their lines (release gate, 2026-12-03).
+                .fixedSize(horizontal: false, vertical: true)
                 .frame(width: OnboardingStyle.column)
-                .padding(.top, 22)
+                .modifier(Arrival(shown: shown))
                 if accountLinkShown {
                     AccountLinkFallback().padding(.top, 8)
                 } else {
-                    AlreadyHaveProButton { actions.signIn() }.padding(.top, 8)
+                    AlreadyHaveProButton { actions.signIn() }.padding(.top, 14)
                 }
             }
         } leading: {
@@ -141,28 +74,7 @@ struct ProScreen: View {
                     .keyboardShortcut(.defaultAction)
             }
         }
-        .task { await reveal() }
-    }
-
-    /// The header arrives as `Reveal` times it: the chip, the price at $93, its count to $30, then the saving with a
-    /// spring. With Reduce Motion the price is $30 from the start and the parts fade in together.
-    private func reveal() async {
-        let reveal = Reveal(reduceMotion: reduceMotion)
-        let began = Date()
-        func at(_ second: Double) async {
-            let wait = second - Date().timeIntervalSince(began)
-            if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
-        }
-        let fade = Animation.easeOut(duration: reduceMotion ? 0.1 : 0.28)
-        if reveal.counting == 0 { dollars = Count.to }
-        await at(reveal.chip)
-        withAnimation(fade) { shown = 1 }
-        await at(reveal.price)
-        withAnimation(fade) { shown = 2 }
-        await at(reveal.count)
-        if reveal.counting > 0 { withAnimation(.easeOut(duration: reveal.counting)) { dollars = Count.to } }
-        await at(reveal.save)
-        withAnimation(reduceMotion ? fade : .spring(response: 0.36, dampingFraction: 0.58)) { shown = 3 }
+        .task { withAnimation(.easeOut(duration: 0.28)) { shown = true } }
     }
 
     private var youHavePro: some View {
@@ -189,47 +101,47 @@ struct ProScreen: View {
     }
 }
 
-/// The price as it counts: whole dollars on every frame of the count (`ProScreen.Count`); read aloud, the price itself.
-private struct CountingPrice: View, Animatable {
-    var dollars: Double
-
-    var animatableData: Double {
-        get { dollars }
-        set { dollars = newValue }
-    }
+/// One plan: its name, its price a month, what it gives (PlanFacts), and a mark — the trial, or "Your plan".
+private struct PlanCard: View {
+    let plan: PlanFacts.Plan
+    let mark: String?
+    let highlighted: Bool
 
     var body: some View {
-        Text(ProScreen.Count.label(dollars))
-            .font(.system(size: 40, weight: .semibold))
-            .tracking(-0.8)
-            .monospacedDigit()
-            .foregroundStyle(MW.textPrimary)
-            .accessibilityLabel(ProScreen.price)
-    }
-}
-
-private struct ProTileView: View {
-    let tile: ProScreen.Tile
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: tile.symbol)
-                .font(.system(size: 15))
-                .foregroundStyle(MW.textPrimary)
-                .frame(width: 34, height: 34)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.08)))
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 0) {
-                Text(tile.title).font(.system(size: 13.5, weight: .semibold)).foregroundStyle(MW.textPrimary)
-                Text(tile.detail).font(.system(size: 12)).foregroundStyle(Color.primary.opacity(0.62))
-                    .lineLimit(1).truncationMode(.tail)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(plan.name).font(.system(size: 15, weight: .semibold)).foregroundStyle(MW.textPrimary)
+                Spacer(minLength: 8)
+                if let mark {
+                    Text(mark)
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundStyle(highlighted ? Color(red: 0.02, green: 0.17, blue: 0.07) : MW.textPrimary)
+                        .padding(.horizontal, 9)
+                        .frame(height: 22)
+                        .background(Capsule().fill(highlighted ? Color(red: 0.19, green: 0.82, blue: 0.35) : Color.primary.opacity(0.12)))
+                }
+            }
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(plan.price).font(.system(size: 34, weight: .semibold)).tracking(-0.6).foregroundStyle(MW.textPrimary)
+                Text(plan.per).font(.system(size: 15, weight: .medium)).foregroundStyle(Color.primary.opacity(0.75))
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(plan.lines, id: \.self) { line in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Image(systemName: "checkmark").font(.system(size: 11, weight: .bold)).foregroundStyle(MW.textPrimary)
+                            .accessibilityHidden(true)
+                        Text(line).font(.system(size: 13)).foregroundStyle(Color.primary.opacity(0.78))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(OnboardingStyle.box))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(MW.border, lineWidth: 0.5))
+        .padding(18)
+        .frame(maxWidth: .infinity, minHeight: 190, alignment: .topLeading)
+        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(OnboardingStyle.box))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
+            .strokeBorder(highlighted ? Color.primary.opacity(0.55) : MW.border, lineWidth: highlighted ? 1.2 : 0.5))
         .accessibilityElement(children: .combine)
     }
 }

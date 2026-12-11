@@ -267,23 +267,23 @@ final class ProAnswerRoute: MeetingAnswerRoute {
 final class OwnKeyAnswerRoute: MeetingAnswerRoute {
     let routeName = "own-key"
 
-    /// The key the user set.
-    var apiKey: () -> String
-    /// The provider the user set.
-    var provider: () -> LLMProvider
+    /// The provider, key and model the user set; nil without a key (TASK-30).
+    var setup: () -> OwnKeySetup?
     /// The completion. The live one is the OpenAI service; the tests bring
     /// their own so nothing reaches the network.
-    var complete: @Sendable (String, String, String, LLMProvider) async throws -> String
+    var complete: @Sendable (String, String, OwnKeySetup) async throws -> String
     let lineTransport: MeetingAnswerLineTransport?
+    /// What a streamed answer learned about the key; a whole answer is reported by the OpenAI service itself.
+    let reportKey: OpenAIService.KeyReport
 
-    init(apiKey: (() -> String)? = nil,
-         provider: (() -> LLMProvider)? = nil,
-         complete: (@Sendable (String, String, String, LLMProvider) async throws -> String)? = nil,
-         lineTransport: MeetingAnswerLineTransport? = nil) {
-        self.apiKey = apiKey ?? { AppSettings.shared.activeAPIKey }
-        self.provider = provider ?? { LLMProvider(rawValue: AppSettings.shared.llmProvider) ?? .openai }
-        self.complete = complete ?? { system, user, key, provider in
-            try await OwnKeyAnswerRoute.liveCompletion(system: system, user: user, apiKey: key, provider: provider)
+    init(setup: (() -> OwnKeySetup?)? = nil,
+         complete: (@Sendable (String, String, OwnKeySetup) async throws -> String)? = nil,
+         lineTransport: MeetingAnswerLineTransport? = nil,
+         reportKey: @escaping OpenAIService.KeyReport = OpenAIService.liveKeyReport) {
+        self.reportKey = reportKey
+        self.setup = setup ?? { AppSettings.shared.ownKeySetup }
+        self.complete = complete ?? { system, user, setup in
+            try await OwnKeyAnswerRoute.liveCompletion(system: system, user: user, setup: setup)
         }
         if let lineTransport {
             self.lineTransport = lineTransport
@@ -295,30 +295,25 @@ final class OwnKeyAnswerRoute: MeetingAnswerRoute {
     }
 
     /// The live completion: the OpenAI service, with the provider the user set.
-    nonisolated static func liveCompletion(system: String,
-                                           user: String,
-                                           apiKey: String,
-                                           provider: LLMProvider) async throws -> String {
-        try await OpenAIService().complete(system: system,
-                                           user: user,
-                                           apiKey: apiKey,
-                                           provider: provider)
+    nonisolated static func liveCompletion(system: String, user: String, setup: OwnKeySetup) async throws -> String {
+        try await OpenAIService().complete(system: system, user: user, setup: setup)
     }
 
-    var isAvailable: Bool { !apiKey().isEmpty }
+    var isAvailable: Bool { setup() != nil }
 
     func answer(system: String,
                 user: String,
                 deadlineMs: Int,
                 stopToken: LiveHintsStopToken) async throws -> MeetingAnswerReply {
         let complete = self.complete
-        let key = apiKey()
-        let chosen = provider()
+        // No key for the chosen provider: nothing is sent, and it reads as the
+        // key being refused.
+        guard let chosen = setup() else { return MeetingAnswerReply(status: 401, retryAfter: nil, text: nil) }
         let outcome = await LiveCall.run(within: .milliseconds(deadlineMs)) {
             // The session may be over: the request never leaves the app
             // (§6.15).
             guard !stopToken.isCancelled else { throw CancellationError() }
-            return try await complete(system, user, key, chosen)
+            return try await complete(system, user, chosen)
         }
         switch outcome {
         case .text(let text):
@@ -445,19 +440,22 @@ final class MeetingAnswerRoutes {
     var ownKey: MeetingAnswerRoute?
     /// The local model — used only when neither cloud route exists.
     var local: MeetingAnswerRoute?
+    /// Whether a Pro user's text goes to Pro or to the provider they picked (TASK-30).
+    var prefersPro: () -> Bool = { AppSettings.shared.textUsesPro }
 
     /// The prompt the memo asks for.
     var summaryPrompt: String = MeetingCoachService.summaryPrompt
 
     /// The budget the user message is built for.
     var budget: MeetingAnswerPrompts.Budget {
-        (pro?.isAvailable == true || ownKey?.isAvailable == true) ? .cloud : .local
+        eligibleRoute()?.0 == .local ? .local : .cloud
     }
 
     /// Asks the model.
     ///
     /// One route answers the request: the first one that can be used now, in
-    /// the order of §3.4 — Pro, the user's own key, then the local model. The
+    /// the order of §3.4 — Pro (while the user chose it, TASK-30), the user's
+    /// own key, then the local model. The
     /// answer of that route is the answer of the request: a refusal is not
     /// hidden behind the next route, and the request gets one deadline, not
     /// one per route.
@@ -490,13 +488,19 @@ final class MeetingAnswerRoutes {
         }
     }
 
-    /// The route the request goes to: the first one that can be used now. The
-    /// local model is used only when neither cloud route exists.
+    /// The route the request goes to, by the one rule every feature uses
+    /// (`TextRoute`): Pro while the user has it and chose it, else the user's
+    /// own provider, else the local model.
     private func eligibleRoute() -> (Kind, MeetingAnswerRoute)? {
-        if let pro, pro.isAvailable { return (.pro, pro) }
-        if let ownKey, ownKey.isAvailable { return (.ownKey, ownKey) }
-        if let local, local.isAvailable { return (.local, local) }
-        return nil
+        let kind = TextRoute.kind(proAvailable: pro?.isAvailable == true, prefersPro: prefersPro(),
+                                  ownKeyAvailable: ownKey?.isAvailable == true,
+                                  localAvailable: local?.isAvailable == true)
+        switch kind {
+        case .pro: return pro.map { (.pro, $0) }
+        case .ownKey: return ownKey.map { (.ownKey, $0) }
+        case .local: return local.map { (.local, $0) }
+        case .none: return nil
+        }
     }
 
     /// Card callers stream; memo requests use whole replies.
@@ -699,7 +703,7 @@ final class MeetingAnswerService {
          generation: @escaping @MainActor () -> Int = { 0 },
          state: MeetingCoachState = .shared,
          stopToken: LiveHintsStopToken = LiveHintsStopToken(),
-         screenEnabled: @escaping @MainActor () -> Bool = { AppSettings.shared.screenContextEnabled },
+         screenEnabled: @escaping @MainActor () -> Bool = { AppSettings.shared.screenContextOn },
          captureScreen: @escaping @MainActor () async -> String? = { nil },
          streamSleep: @escaping @MainActor @Sendable (Int) async throws -> Void = {
              try await Task.sleep(for: .milliseconds($0))

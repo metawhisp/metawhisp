@@ -54,6 +54,17 @@ enum LLMRequestBody {
         return "\(data.count)-byte body, not JSON (content not logged)"
     }
 
+    /// TASK-26 — what the server refused by the plan or its limits, in its own words for the user: 403 `plan_required`,
+    /// 429 `ai_limit`, 429 `meeting_limit`. Nil for any other failure.
+    static func planRefusal(status: Int, data: Data) -> String? {
+        struct Refusal: Decodable { let error: String; let code: String }
+        guard let refusal = try? JSONDecoder().decode(Refusal.self, from: data), !refusal.error.isEmpty else { return nil }
+        switch (status, refusal.code) {
+        case (403, "plan_required"), (429, "ai_limit"), (429, "meeting_limit"): return refusal.error
+        default: return nil
+        }
+    }
+
     /// Body for `POST /api/pro/advice`. Optional `tier` + `serviceId` are
     /// the new ITER-041 fields; both default to nil so callers that haven't
     /// migrated yet keep producing the original 2-field body shape.

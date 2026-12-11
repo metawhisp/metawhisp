@@ -359,8 +359,8 @@ extension ScreenAgentDeliveryTests {
                              deadlineAt: Date().addingTimeInterval(10))
         let run = try XCTUnwrap(
             ModelContext(container).fetch(FetchDescriptor<ScreenAgentRun>()).first)
-        XCTAssertEqual(run.promptVersion, ScreenAgentPrompts.insight.version)
-        XCTAssertTrue(run.promptVersion.hasPrefix("insight.v"))
+        XCTAssertEqual(run.promptVersion, ScreenAgentPrompts.insightHint.version)
+        XCTAssertTrue(run.promptVersion.hasPrefix("insight-hint.v"))
     }
 
     /// The signature is derived from the text, so it cannot be forgotten: a
@@ -376,25 +376,23 @@ extension ScreenAgentDeliveryTests {
                        "the signature is a pure function of the text")
     }
 
-    /// The run that actually happens is the investigation: with screen history
-    /// in hand the assistant sends `investigationSystemPrompt`, and that is the
-    /// text whose wording decides whether the agent speaks. Signing the
-    /// single-pass prompt for both routes meant editing the real production
-    /// prompt changed behaviour while every run kept the old signature, so
-    /// "after which prompt edit did it get worse?" answered confidently and
-    /// wrongly (Codex).
-    func testTheInvestigationPromptIsSignedApartFromTheSinglePass() {
-        XCTAssertNotEqual(ScreenAgentPrompts.insightInvestigation.version,
-                          ScreenAgentPrompts.insight.version,
+    /// The run that actually happens is the hint: one call under
+    /// `hintSystemPrompt`, and that is the text whose wording decides whether
+    /// the agent speaks. Signing one text for two routes meant editing the
+    /// real production prompt changed behaviour while every run kept the old
+    /// signature, so "after which prompt edit did it get worse?" answered
+    /// confidently and wrongly (Codex).
+    func testTheHintPromptIsSignedApartFromTheOtherRoutes() {
+        XCTAssertNotEqual(ScreenAgentPrompts.insightHint.version,
+                          ScreenAgentPrompts.task.version,
                           "two different texts cannot share one identity")
         XCTAssertTrue(
-            ScreenAgentPrompts.insightInvestigation.version.hasPrefix("insight-investigation.v"))
+            ScreenAgentPrompts.insightHint.version.hasPrefix("insight-hint.v"))
     }
 
-    /// A run opens before its route is known — history is fetched after the row
-    /// exists — so the true prompt identity can only be recorded at completion.
-    /// An unmeasured route must not erase a measured one, the same rule
-    /// `modelRoute` already follows.
+    /// A run opens before its prompt identity is known, so the true identity
+    /// can only be recorded at completion. An unmeasured route must not erase
+    /// a measured one, the same rule `modelRoute` already follows.
     @MainActor
     func testCompletingARunCorrectsThePromptItRecorded() throws {
         let (service, container) = try makeService()
@@ -402,15 +400,15 @@ extension ScreenAgentDeliveryTests {
             service.beginRun(contextID: UUID(), trigger: "contextAccepted",
                              deadlineAt: Date().addingTimeInterval(10)))
         service.completeRun(runID: runID, outcomeReason: "advice",
-                            promptVersion: ScreenAgentPrompts.insightInvestigation.version)
+                            promptVersion: ScreenAgentPrompts.task.version)
         var run = try XCTUnwrap(
             ModelContext(container).fetch(FetchDescriptor<ScreenAgentRun>()).first)
-        XCTAssertEqual(run.promptVersion, ScreenAgentPrompts.insightInvestigation.version)
+        XCTAssertEqual(run.promptVersion, ScreenAgentPrompts.task.version)
 
         service.completeRun(runID: runID, outcomeReason: "advice")
         run = try XCTUnwrap(
             ModelContext(container).fetch(FetchDescriptor<ScreenAgentRun>()).first)
-        XCTAssertEqual(run.promptVersion, ScreenAgentPrompts.insightInvestigation.version,
+        XCTAssertEqual(run.promptVersion, ScreenAgentPrompts.task.version,
                        "not-measured must not overwrite a measurement")
     }
 

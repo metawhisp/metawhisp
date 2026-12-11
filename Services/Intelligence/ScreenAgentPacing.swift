@@ -52,6 +52,17 @@ enum ScreenAgentPacing: String, CaseIterable, Identifiable {
         }
     }
 
+    /// The budget for RUNS — each a paid model request — as distinct from the
+    /// cards above, which count only what was shown. Twice the card cap a day;
+    /// an experiment to be measured, not a figure taken from anywhere.
+    var runLimits: HintRunLedger.Limits {
+        switch self {
+        case .quiet: return .init(minimumSecondsBetween: 10 * 60, dailyLimit: 20)
+        case .balanced: return .init(minimumSecondsBetween: 3 * 60, dailyLimit: 40)
+        case .frequent: return .init(minimumSecondsBetween: 60, dailyLimit: 120)
+        }
+    }
+
     /// How long the same idea stays suppressed. A quieter setting should also
     /// mean a longer memory for repeats, or the user still gets the same
     /// thought twice in a day they asked to be quiet.

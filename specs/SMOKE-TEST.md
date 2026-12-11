@@ -148,20 +148,29 @@ Last updated: 2026-05-01
 - [ ] **M-tt2.** Manual recording (no calendar event) — LLM-generated title
       is used as before. (Resolver falls back when calendarEventTitle is nil.)
 
-### Meeting recording — back-to-back via calendar eventID (ITER-028.2)
+### Meeting recording — one call, one recording (TASK-46, replaces ITER-028.2)
 
-- [ ] **M-bb1.** Two adjacent calendar meetings: A at HH:30-HH:00, B at HH:00-HH:30
-      next slot. Auto-start at HH:30, recording continues past HH:00, gate fires
-      `.calendarReady(B)` at HH:00 → log shows `back-to-back via eventID: newID=…
-      → stop A, immediately fire B countdown`. B records as its own conversation.
-- [ ] **M-bb2.** Same calendar event re-emitted (gate ticks) — recording is NOT
-      stopped. Log shows no `back-to-back` line for the re-emit.
-- [ ] **M-bb3.** Manual recording (RECORD button) is NEVER killed by gate
-      transitions, even when calendar events fire while it runs.
-- [ ] **M-bb4.** Stop reason is logged on every meeting stop:
+- [ ] **M-bb1.** Two adjacent calendar meetings, A HH:30–HH:00 and B HH:00–HH:30,
+      each with its own Meet link. Stay in A's room past HH:00 → ONE recording,
+      named A; no stop at HH:00, no B countdown (owner D1, D3).
+- [ ] **M-bb2.** Leave A's room ("Leave call"), join B's room → after ~10 s the log
+      shows `the call moved (to a room's call in com.google.chrome)` and
+      `stopMeetingRecording reason=call-changed:com.google.chrome`; B's countdown
+      starts and B records as its own conversation, named B.
+- [ ] **M-bb3.** Join B's room 5–15 min before its start (early join) → the
+      recording is named B from the start.
+- [ ] **M-bb4.** In A's call, look at another room's old tab for a few seconds and
+      come back → nothing stops. (Known limit: another room's page in front for a
+      full minute while A goes on moves the recording.)
+- [ ] **M-bb5.** Manual recording (RECORD button) is never moved or stopped by a
+      call change or a calendar event.
+- [ ] **M-bb6.** Stop reason is logged on every meeting stop:
       `[MetaWhisp] ▶️ stopMeetingRecording reason=<X>` where X is one of
       `recorder-auto-stop:…`, `user-toggle`, `dictation-end-card-tap`,
-      `back-to-back-eventID:…`. No more "unknown stop after 86s" mysteries.
+      `call-changed:…`, `calendar-end-…`.
+- [ ] **M-bb7.** No calendar event: a Meet room A ends by itself (leave, wait for the
+      quiet stop), then within 10 min another Meet room B records → two meetings in
+      the list, not one "Google Meet". Back in room A instead → one meeting.
 
 ### Meeting recording
 

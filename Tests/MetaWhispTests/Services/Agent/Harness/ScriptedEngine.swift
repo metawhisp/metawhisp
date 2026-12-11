@@ -10,8 +10,10 @@ final class ScriptedEngine: DecisionEngine, @unchecked Sendable {
     private let irreversible: @Sendable (AgentAction) -> Double
     private let grant: @Sendable (AgentAction) -> Double?
     private let riskFails: @Sendable (AgentAction) -> Bool
+    private let writing: @Sendable (ComputerWriteRequest) async throws -> JevProbability?
     private let lock = NSLock()
     private var risks: [(action: AgentAction, page: PageSummary, goal: String)] = []
+    private var writes: [ComputerWriteRequest] = []
 
     /// By default the script answers both risk questions — C "reversible",
     /// E "no grant" — as Jev does; a test leaves E out with `grant: nil`, or
@@ -19,11 +21,13 @@ final class ScriptedEngine: DecisionEngine, @unchecked Sendable {
     init(choice: @escaping @Sendable (ChooseRequest) -> ChooseAnswer,
          irreversible: @escaping @Sendable (AgentAction) -> Double = { _ in 0.05 },
          grant: @escaping @Sendable (AgentAction) -> Double? = { _ in 0.0 },
-         riskFails: @escaping @Sendable (AgentAction) -> Bool = { _ in false }) {
+         riskFails: @escaping @Sendable (AgentAction) -> Bool = { _ in false },
+         writing: @escaping @Sendable (ComputerWriteRequest) async throws -> JevProbability? = { _ in nil }) {
         self.choice = choice
         self.irreversible = irreversible
         self.grant = grant
         self.riskFails = riskFails
+        self.writing = writing
     }
 
     /// The risk call a script fails, as a timeout or a 503 would.
@@ -37,6 +41,13 @@ final class ScriptedEngine: DecisionEngine, @unchecked Sendable {
     }
 
     func choose(_ request: ChooseRequest) async throws -> ChooseAnswer { choice(request) }
+
+    var writeQuestions: [ComputerWriteRequest] { lock.withLock { writes } }
+
+    func computerWrite(_ request: ComputerWriteRequest) async throws -> ComputerWriteAnswer {
+        lock.withLock { writes.append(request) }
+        return ComputerWriteAnswer(probability: try await writing(request), usage: EngineUsage(costUSD: 0.0005))
+    }
 
     func risk(of action: AgentAction, on page: PageSummary, goal: String) async throws -> RiskAnswer {
         lock.lock()

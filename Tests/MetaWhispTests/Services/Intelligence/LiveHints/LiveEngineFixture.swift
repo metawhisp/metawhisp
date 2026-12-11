@@ -11,6 +11,8 @@ final class FakeLiveEngine: TranscriptionEngine, @unchecked Sendable {
         let language: String?
         let promptWords: [String]
         let countUsage: Bool
+        /// TASK-26 — where the audio sits in its meeting, as the call carried it (`MeetingSpan.current`).
+        var span: MeetingSpan? = nil
     }
 
     /// Answers a call. The index is the call's number, starting at zero.
@@ -40,7 +42,8 @@ final class FakeLiveEngine: TranscriptionEngine, @unchecked Sendable {
             recorded.append(Call(sampleCount: audioSamples.count,
                                  language: language,
                                  promptWords: promptWords,
-                                 countUsage: countUsage))
+                                 countUsage: countUsage,
+                                 span: MeetingSpan.current))
             return recorded.count - 1
         }
         let responder = lock.withLock { self.responder }

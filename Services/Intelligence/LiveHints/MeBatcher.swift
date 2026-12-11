@@ -258,13 +258,22 @@ actor MeBatcher {
         await transcribe(batch)
     }
 
+    /// TASK-26 — the stream's samples a batch covers, for its place in the meeting: from its first utterance's start to
+    /// its last one's end, and never shorter than its audio (the silences laid between utterances), which the server
+    /// would refuse as longer than its span.
+    static func range(of batch: [Utterance], audioSamples: Int) -> LiveSampleRange? {
+        guard let first = batch.first, let last = batch.last else { return nil }
+        return LiveSampleRange(from: first.startSample, to: max(last.endSample, first.startSample + audioSamples))
+    }
+
     /// Transcribes the batch and reports the sentences with their times.
     private func transcribe(_ batch: [Utterance]) async {
         let layout = await makeLayout(batch)
         // The check stands right before the call: the meeting may have ended
         // while the audio was fetched (§6.15).
         guard !stopToken.isCancelled else { return }
-        let outcome = await transcriber.call(samples: layout.samples, stream: .me)
+        let outcome = await transcriber.call(samples: layout.samples, stream: .me,
+                                             range: Self.range(of: batch, audioSamples: layout.samples.count))
         switch outcome {
         case .text(let result):
             // The meeting may have ended while the batch was on its way.

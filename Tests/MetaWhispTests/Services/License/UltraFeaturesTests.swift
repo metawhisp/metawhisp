@@ -2,9 +2,10 @@ import SwiftData
 import XCTest
 @testable import MetaWhisp
 
-/// U1 (owner, 2026-10-25) — screen hints and the browser agent are not part of Pro: one local switch, off unless set
-/// by hand and never shown in the app, turns them on (`defaults write com.metawhisp.app ultraPreview -bool true`).
-/// Every test of the switch off has its brother on: off, none of it runs or shows (F1); on, all of it works as today
+/// U1 (owner, 2026-10-25) — screen hints are not part of Pro: one local switch, off unless set by hand and never shown
+/// in the app, turns them on (`defaults write com.metawhisp.app ultraPreview -bool true`). The agent left the switch on
+/// 2026-12-02 (TASK-34): its gate is the plan, and the tests of a gate open and closed below are of that gate.
+/// Every test of a gate off has its brother on: off, none of it runs or shows (F1); on, all of it works as today
 /// (F2); and what the user set for them is never written, so the switch on brings back exactly what they had (F3).
 /// MetaChat mentions browsing only while the agent is there (F5). Settings and licences are the test's own, or the
 /// app's put back after.
@@ -92,26 +93,70 @@ final class UltraFeaturesTests: XCTestCase {
         }
     }
 
-    /// The app's own service reads the switch from the app's defaults at each ask — here the test process's own, put
-    /// back after: off by default, no errand is offered; on, as the user set. Nothing here asks for a licence: the
-    /// start's Pro check is never reached with the switch off.
-    func testTheAppsServiceFollowsTheSwitch() {
+    /// Owner, 2026-12-02 (TASK-34): on our server the agent is open on the $15 plan, its trial (the server names it
+    /// "full") and legacy Pro; on $5 and Free it is not offered. The app's own service reads the plan at each ask; the
+    /// Ultra switch decides nothing for it, and the user's own switch still does.
+    func testTheAppsServiceFollowsThePlanNotTheSwitch() {
+        let putBack = Self.savedAgentState()
+        defer { putBack() }
         let defaults = UserDefaults.standard
-        let saved = defaults.object(forKey: UltraFeatures.key)
-        let settings = AppSettings.shared
-        let savedOn = settings.browserAgentOn
-        defer {
-            if let saved { defaults.set(saved, forKey: UltraFeatures.key) } else { defaults.removeObject(forKey: UltraFeatures.key) }
-            settings.browserAgentOn = savedOn
+        for ultra in [nil, false, true] as [Bool?] {
+            if let ultra { defaults.set(ultra, forKey: UltraFeatures.key) } else { defaults.removeObject(forKey: UltraFeatures.key) }
+            for (plan, active, open) in Self.plans {
+                Self.set(plan: plan, active: active)
+                AppSettings.shared.browserAgentOn = true
+                let named = "plan=\(plan ?? "none") active=\(active) ultra=\(ultra.map(String.init) ?? "unset")"
+                XCTAssertEqual(AgentService.shared.canRunErrands, open, "offered: \(named)")
+                XCTAssertEqual(AgentService.shared.canStartErrands, open, "can start: \(named)")
+                XCTAssertEqual(ChatToolExecutor().canRunErrands(), open, "MetaChat: \(named)")
+                AppSettings.shared.browserAgentOn = false
+                XCTAssertFalse(AgentService.shared.canRunErrands, "the user's own switch still decides: \(named)")
+            }
         }
-        settings.browserAgentOn = true
-        defaults.removeObject(forKey: UltraFeatures.key)
-        XCTAssertFalse(AgentService.shared.canRunErrands, "off by default: no errand offered")
-        XCTAssertFalse(AgentService.shared.canStartErrands)
-        defaults.set(true, forKey: UltraFeatures.key)
-        XCTAssertTrue(AgentService.shared.canRunErrands, "on: offered as today")
-        settings.browserAgentOn = false
-        XCTAssertFalse(AgentService.shared.canRunErrands, "on, the user's own switch still decides")
+    }
+
+    /// The trial is the server's "full" with `trial` set: nothing is taken from it here.
+    func testTheTrialIsOfferedTheAgent() {
+        let putBack = Self.savedAgentState()
+        defer { putBack() }
+        UserDefaults.standard.removeObject(forKey: UltraFeatures.key)
+        AppSettings.shared.browserAgentOn = true
+        Self.set(plan: "full", active: true)
+        LicenseService.shared.isTrial = true
+        XCTAssertTrue(AgentService.shared.canRunErrands)
+    }
+
+    /// A plan bought or ended while the app runs counts at the next ask.
+    func testAPlanBoughtOrEndedCountsAtTheNextAsk() {
+        let putBack = Self.savedAgentState()
+        defer { putBack() }
+        AppSettings.shared.browserAgentOn = true
+        Self.set(plan: "transcription", active: true)
+        XCTAssertFalse(AgentService.shared.canRunErrands)
+        Self.set(plan: "full", active: true)
+        XCTAssertTrue(AgentService.shared.canRunErrands)
+        Self.set(plan: "full", active: false)
+        XCTAssertFalse(AgentService.shared.canRunErrands)
+    }
+
+    private static let plans: [(plan: String?, active: Bool, open: Bool)] = [
+        ("full", true, true), ("pro", true, true), ("legacy", true, true),
+        ("transcription", true, false), ("free", true, false), ("full", false, false), (nil, false, false),
+    ]
+
+    private static func set(plan: String?, active: Bool) {
+        LicenseService.shared.plan = plan
+        LicenseService.shared.applyPlan(active: active)
+    }
+
+    private static func savedAgentState() -> @MainActor () -> Void {
+        let (l, s, d) = (LicenseService.shared, AppSettings.shared, UserDefaults.standard)
+        let (plan, pro, cloud, trial, on) = (l.plan, l.isPro, l.hasCloudDictation, l.isTrial, s.browserAgentOn)
+        let ultra = d.object(forKey: UltraFeatures.key)
+        return {
+            (l.plan, l.isPro, l.hasCloudDictation, l.isTrial, s.browserAgentOn) = (plan, pro, cloud, trial, on)
+            if let ultra { d.set(ultra, forKey: UltraFeatures.key) } else { d.removeObject(forKey: UltraFeatures.key) }
+        }
     }
 
     // MARK: - MetaChat, typed or by voice
@@ -381,25 +426,38 @@ final class UltraFeaturesTests: XCTestCase {
 
     // MARK: - Settings
 
-    /// Off (F1): no Agent tab.
-    func testOffSettingsHasNoAgentTab() {
-        XCTAssertEqual(MainSettingsView.SettingsTab.shown(ultra: false).map(\.rawValue),
+    /// Outside the plan: no Agent tab.
+    func testWithoutThePlanSettingsHasNoAgentTab() {
+        XCTAssertEqual(MainSettingsView.SettingsTab.shown(agent: false).map(\.rawValue),
                        ["General", "Dictation", "Meetings", "Second Brain", "Integrations"])
     }
 
-    /// On (F2): the six tabs, as today.
-    func testOnSettingsHasTheAgentTabAsToday() {
-        XCTAssertEqual(MainSettingsView.SettingsTab.shown(ultra: true), MainSettingsView.SettingsTab.allCases)
+    /// On the plan: the six tabs.
+    func testOnThePlanSettingsHasTheAgentTab() {
+        XCTAssertEqual(MainSettingsView.SettingsTab.shown(agent: true), MainSettingsView.SettingsTab.allCases)
         XCTAssertEqual(MainSettingsView.SettingsTab.allCases.last, .agent)
     }
 
-    /// Settings builds its tabs from the switch, and the Screen Agent card and the Realtime task detection row only
-    /// behind it — the only controls of those two settings. Read from the source: SwiftUI bodies have no test
+    /// The plan ended with the Agent tab open: Settings shows General, never a tab the picker does not have.
+    func testTheAgentTabClosesWithThePlan() {
+        typealias Tab = MainSettingsView.SettingsTab
+        XCTAssertEqual(Tab.agent.open(agent: false), .general)
+        XCTAssertEqual(Tab.agent.open(agent: true), .agent)
+        for tab in Tab.allCases where tab != .agent {
+            XCTAssertEqual(tab.open(agent: false), tab)
+            XCTAssertEqual(tab.open(agent: true), tab)
+        }
+    }
+
+    /// Settings builds its tabs from the plan, and the Screen Agent card and the Realtime task detection row only
+    /// behind the switch — the only controls of those two settings. Read from the source: SwiftUI bodies have no test
     /// harness here.
     func testSettingsBuildsTheHintRowsOnlyBehindTheSwitch() throws {
         let lines = try codeLines(of: "Views/Windows/MainSettingsView.swift")
-        XCTAssertTrue(lines.contains { $0.contains("ForEach(SettingsTab.shown(ultra: UltraFeatures.isOn()))") },
-                      "the tab picker shows the tabs the switch allows")
+        XCTAssertTrue(lines.contains { $0.contains("ForEach(SettingsTab.shown(agent: agentIsOpen))") },
+                      "the tab picker shows the tabs the plan allows")
+        XCTAssertTrue(lines.contains { $0.contains(".onChange(of: agentIsOpen) { _, open in selectedTab = selectedTab.open(agent: open) }") },
+                      "a tab the plan closed is left")
         XCTAssertFalse(lines.contains { $0.contains("ForEach(SettingsTab.allCases)") }, "never every tab")
         for (part, binding) in [("proactiveSection", "$settings.proactiveEnabled"),
                                 ("realtimeTaskDetectionRow", "$settings.realtimeScreenReactionEnabled")] {
@@ -416,8 +474,8 @@ final class UltraFeaturesTests: XCTestCase {
 
     // MARK: - What the user set (F3)
 
-    /// A user who had the hints, the reactor and the agent on in 1.3.37: the switch off stops all three and writes
-    /// none of their settings; the switch on brings back exactly what they had.
+    /// A user who had the hints, the reactor and the agent on in 1.3.37: the switch off stops the hints and the
+    /// reactor, the plan's end the agent, and neither writes their settings; back on, exactly what they had.
     func testWhatTheUserSetIsKeptThroughOffAndOn() async {
         let s = AppSettings.shared
         let saved = (s.proactiveEnabled, s.realtimeScreenReactionEnabled, s.browserAgentOn)
@@ -431,8 +489,7 @@ final class UltraFeaturesTests: XCTestCase {
             try? await Task.sleep(for: .milliseconds(200))
             let named = "ultra=\(ultra)"
             XCTAssertEqual(woken, ultra ? ["reactor", "hints"] : [], named)
-            XCTAssertEqual(AgentSettings.app.gated(by: { ultra }).isOn(), ultra, named)
-            XCTAssertEqual(MainSettingsView.SettingsTab.shown(ultra: ultra).contains(.agent), ultra, named)
+            XCTAssertEqual(AgentSettings.app.gated(by: { ultra }).isOn(), ultra, "the agent's gate: \(named)")
             XCTAssertTrue(s.proactiveEnabled, "the hints' setting is kept: \(named)")
             XCTAssertTrue(s.realtimeScreenReactionEnabled, "the reactor's setting is kept: \(named)")
             XCTAssertTrue(s.browserAgentOn, "the agent's setting is kept: \(named)")
@@ -657,6 +714,7 @@ final class UltraFeaturesTests: XCTestCase {
         let store = try container()
         let executor = ChatToolExecutor()
         executor.configure(modelContainer: store)
+        executor.hereApp = { nil }
         executor.canRunErrands = { service.canRunErrands }
         executor.startErrand = { goal, origin, output, start in
             service.start(goal: goal, origin: origin, output: output, start: start)

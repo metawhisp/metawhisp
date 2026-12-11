@@ -24,7 +24,8 @@ final class CloudTranscriptionProviderTests: XCTestCase {
 
     func testOpenAIMapping() {
         XCTAssertEqual(CloudTranscriptionProvider.openai.displayName, "OpenAI")
-        XCTAssertEqual(CloudTranscriptionProvider.openai.model, "whisper-1")
+        // TASK-54: whisper-1 shuts down on 2027-02-26; gpt-transcribe is its file-upload replacement.
+        XCTAssertEqual(CloudTranscriptionProvider.openai.model, "gpt-transcribe")
         XCTAssertEqual(CloudTranscriptionProvider.openai.endpoint.absoluteString,
                        "https://api.openai.com/v1/audio/transcriptions")
     }

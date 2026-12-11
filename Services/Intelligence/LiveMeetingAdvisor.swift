@@ -227,7 +227,8 @@ final class LiveMeetingAdvisor: ObservableObject {
             system: recorder.systemAudio,
             pauseWindows: { recorder.pauseWindowsSnapshot() },
             generation: { recorder.recordingGeneration },
-            engine: { await coordinator.engineWhenReady(within: .seconds(10)) },
+            meetingID: { recorder.meetingID },
+            engine: { await coordinator.engineWhenReady(within: .seconds(10), for: .meeting) },
             language: { settings.transcriptionLanguage == "auto" ? nil : settings.transcriptionLanguage },
             promptWords: { language in TranscriptionLanguageResolver.enginePromptWords(language: language) },
             isAutoOn: { settings.meetingAutoAnswer },
@@ -239,7 +240,7 @@ final class LiveMeetingAdvisor: ObservableObject {
             routes: routes,
             combo: { MeetingHelpCombo(keyCode: settings.meetingHelpKeyCode,
                                       modifiers: settings.meetingHelpModifiers) },
-            screenEnabled: { settings.screenContextEnabled },
+            screenEnabled: { settings.screenContextOn },
             captureScreen: captureScreen)
     }
 }

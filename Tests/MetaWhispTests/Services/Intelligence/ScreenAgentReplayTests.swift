@@ -223,7 +223,7 @@ final class ScreenAgentReplayTests: XCTestCase {
                 confidence: testCase.confidence
             )
             let retrieved = (testCase.retrieved ?? []).enumerated().map {
-                InsightInvestigator.RetrievedRef(id: "m\($0.offset)", text: $0.element)
+                InsightContextPack.Entry(id: "m\($0.offset)", text: $0.element)
             }
             // ITER-069.9 — the vision path, exactly as production runs it:
             // server-shaped facts into evidence, and only the facts that are
@@ -232,8 +232,10 @@ final class ScreenAgentReplayTests: XCTestCase {
                 ScreenAgentVisionResponse.VisualFact(
                     evidenceID: "v\($0.offset)", statement: $0.element)
             }
+            var pack = InsightContextPack()
+            pack.stated = retrieved
             let (evidence, ids) = ScreenAgentCandidateAdapter.evidence(
-                contextID: UUID(), ocrText: testCase.screen, retrieved: retrieved,
+                contextID: UUID(), ocrText: testCase.screen, pack: pack,
                 visualFacts: visualFacts,
                 now: Date(timeIntervalSince1970: 1_787_000_000))
             var candidate = ScreenAgentCandidateAdapter.candidate(from: insight, citing: ids)

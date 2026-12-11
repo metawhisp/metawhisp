@@ -114,6 +114,6 @@ final class StopReasonIsARefusalTests: XCTestCase {
         XCTAssertFalse(CalendarAutoStartRetry.isRefusal(stopReason: "recorder-auto-stop:silenceTimeout"))
         XCTAssertFalse(CalendarAutoStartRetry.isRefusal(stopReason: "calendar-end-grace:E1"))
         XCTAssertFalse(CalendarAutoStartRetry.isRefusal(stopReason: "calendar-end-hard-stop:E1"))
-        XCTAssertFalse(CalendarAutoStartRetry.isRefusal(stopReason: "back-to-back-eventID:E2"))
+        XCTAssertFalse(CalendarAutoStartRetry.isRefusal(stopReason: "call-changed:com.google.chrome"))
     }
 }

@@ -95,6 +95,26 @@ struct RiskAnswer: Equatable {
     let usage: EngineUsage?
 }
 
+/// The request's own words and the verified app about to receive text.
+struct ComputerWriteRequest: Encodable, Equatable, Sendable {
+    let userRequest: String
+    let appName: String
+    let bundleID: String
+    let followsCapturedContext: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case userRequest = "user_request"
+        case appName = "app_name"
+        case bundleID = "bundle_id"
+        case followsCapturedContext = "verified_continuation_of_capture"
+    }
+}
+
+struct ComputerWriteAnswer: Equatable {
+    let probability: JevProbability?
+    let usage: EngineUsage?
+}
+
 /// Picks every step; no LLM ever does (decision 12).
 protocol DecisionEngine: Sendable {
     var name: String { get }
@@ -104,6 +124,13 @@ protocol DecisionEngine: Sendable {
     func choose(_ request: ChooseRequest) async throws -> ChooseAnswer
     /// C and E read the errand's goal as `task`, the page, and the control.
     func risk(of action: AgentAction, on page: PageSummary, goal: String) async throws -> RiskAnswer
+    func computerWrite(_ request: ComputerWriteRequest) async throws -> ComputerWriteAnswer
+}
+
+extension DecisionEngine {
+    func computerWrite(_ request: ComputerWriteRequest) async throws -> ComputerWriteAnswer {
+        ComputerWriteAnswer(probability: nil, usage: nil)
+    }
 }
 
 /// Writes an errand's plan from the user's own words (ITER-074 §3.1): once,

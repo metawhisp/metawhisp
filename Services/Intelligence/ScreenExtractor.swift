@@ -148,31 +148,25 @@ final class ScreenExtractor: ObservableObject {
         }
 
         let prompt = buildPrompt(visits: trimmed)
-        NSLog("[ScreenExtractor] batch start: %d contexts, %d visit records → %d visits, prompt %d chars, route=%@", contexts.count, visitRecords.count, trimmed.count, prompt.count, LocalLLMService.shared.isReady ? "local" : (LicenseService.shared.isPro ? "pro" : "byok"))
+        let route = TextRoute.current()   // TASK-30 — the one route every feature uses
+        NSLog("[ScreenExtractor] batch start: %d contexts, %d visit records → %d visits, prompt %d chars, route=%@", contexts.count, visitRecords.count, trimmed.count, prompt.count, route.name)
 
         do {
             let response: String
-            // ITER-051 F1.3 — local model first (free + private), same priority
-            // order as MemoryExtractor. Falls to cloud paths when not loaded.
-            if LocalLLMService.shared.isReady {
+            switch route {
+            case .local:
                 // ITER-057.5 — 384 tokens truncated the JSON (up to 20 observations
                 // + memories + tasks), producing the hourly "Parse error" loop.
                 response = try await LocalLLMService.shared.completeBlocking(
                     system: Self.systemPrompt, user: prompt,
                     maxUserChars: 6000, maxTokens: 1024)
-            } else if LicenseService.shared.isPro, let licenseKey = LicenseService.shared.licenseKey {
+            case .pro(let licenseKey):
                 NSLog("[ScreenExtractor] Analyzing %d visits via Pro proxy", trimmed.count)
                 response = try await callProProxy(system: Self.systemPrompt, user: prompt, licenseKey: licenseKey)
-            } else {
-                let apiKey = settings.activeAPIKey
-                guard !apiKey.isEmpty else { return }
-                let provider = LLMProvider(rawValue: settings.llmProvider) ?? .openai
-                response = try await llm.complete(
-                    system: Self.systemPrompt,
-                    user: prompt,
-                    apiKey: apiKey,
-                    provider: provider
-                )
+            case .ownKey(let setup):
+                response = try await llm.complete(system: Self.systemPrompt, user: prompt, setup: setup)
+            case .none:
+                return
             }
 
             guard let parsed = parseResponse(response) else {
@@ -740,8 +734,7 @@ final class ScreenExtractor: ObservableObject {
         // ITER-051 F1.3 — the local model is a first-class access path, same
         // as MemoryExtractor/TaskExtractor (the Memories screen already told
         // local-only users these readers work).
-        !settings.activeAPIKey.isEmpty || LicenseService.shared.isPro
-            || LocalLLMService.shared.isReady
+        TextRoute.current() != .none
     }
 
     // MARK: - Dedup helpers (cheap Swift-side check against last N entries)

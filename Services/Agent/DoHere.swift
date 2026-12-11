@@ -8,6 +8,7 @@ struct HereResult: Equatable, Sendable {
     var unknown: [String] = []
     var pick: [String] = []
     var failed: [String] = []
+    var windowWithoutWebForm: UserWindowRef? = nil
 
     /// `{"filled": [...], "unknown": [...], "pick": [...], "failed": [...]}` — the brief's shape with the fields
     /// that failed, laid out as the agent's other texts for a model are (`LayoutJSON`).
@@ -35,6 +36,12 @@ final class UserWindow {
         mutating func activated(_ pid: pid_t) {
             if pid != own { last = pid }
         }
+
+        func target(atSend frontmost: pid_t?) -> pid_t? {
+            guard let frontmost else { return nil }
+            // The activation notice can arrive after the app is already in front.
+            return frontmost == own ? last : frontmost
+        }
     }
 
     private var trail = Trail(own: ProcessInfo.processInfo.processIdentifier)
@@ -52,12 +59,16 @@ final class UserWindow {
         }
     }
 
-    /// That app's process, while it runs.
+    /// The app in front at send, or the app the user came from when typing in MetaWhisp.
     var pid: pid_t? {
-        guard let last = trail.last, let app = NSRunningApplication(processIdentifier: last), !app.isTerminated else {
+        let frontmost = NSWorkspace.shared.frontmostApplication.flatMap { app in
+            app.isTerminated ? nil : app.processIdentifier
+        }
+        guard let target = trail.target(atSend: frontmost),
+              let app = NSRunningApplication(processIdentifier: target), !app.isTerminated else {
             return nil
         }
-        return last
+        return target
     }
 }
 
@@ -102,8 +113,15 @@ struct DoHere {
     }
 
     private func fill(_ pid: pid_t, goal: String) async -> HereResult {
-        guard let look = await look(pid), !look.fields.isEmpty else {
+        guard let look = await look(pid) else {
             log("[DoHere] nothing to fill")
+            return HereResult()
+        }
+        if look.fields.isEmpty {
+            log("[DoHere] nothing to fill")
+            if case .windowWithoutWebForm(let window) = look.surface {
+                return HereResult(windowWithoutWebForm: window)
+            }
             return HereResult()
         }
         let page = ObservedPage(url: "", title: look.title, truncated: false, flags: .none, elements: [],
@@ -206,9 +224,15 @@ struct DoHere {
                      reading: @escaping @Sendable (pid_t) -> HereNode?) async -> HereLook? {
         let clock = ContinuousClock()
         let end = clock.now + within
+        var sawWebPage = false
         while true {
             let look = await Task.detached(priority: .userInitiated) { reading(pid).map(HereEyes.look(at:)) }.value
-            guard let seen = look, seen.fields.isEmpty, clock.now < end else { return look }
+            guard var seen = look else { return nil }
+            if case .webPage = seen.surface { sawWebPage = true }
+            if !seen.fields.isEmpty || clock.now >= end {
+                if sawWebPage, case .windowWithoutWebForm = seen.surface { seen.surface = .unknown }
+                return seen
+            }
             await HereHands.rest(every)
         }
     }

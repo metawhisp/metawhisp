@@ -89,7 +89,7 @@ final class MeetingAnswerStreamTransportTests: XCTestCase {
     func testOwnKeyMalformedSuccessfulJSONStillFailsWith500() async {
         for raw in ["{}", "malformed JSON"] {
             let lines = StreamLineFake(lines: [raw], contentType: "application/json")
-            let route = OwnKeyAnswerRoute(apiKey: { "key" }, provider: { .openai }, lineTransport: { _ in lines.response() })
+            let route = OwnKeyAnswerRoute(setup: { OwnKeySetup(provider: .openai, key: "key", model: "test-model") }, lineTransport: { _ in lines.response() })
             let events = await collect(route.stream(system: "s", user: "u", deadlineMs: 6_000,
                                                    stopToken: LiveHintsStopToken(), handle: LiveHintsRequestHandle()))
             XCTAssertEqual(events, [end(500)], raw)
@@ -103,7 +103,7 @@ final class MeetingAnswerStreamTransportTests: XCTestCase {
             "data: [DONE]", "data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}"
         ])
         let requests = StreamRequestRecorder()
-        let route = OwnKeyAnswerRoute(apiKey: { "test-key" }, provider: { .cerebras }, lineTransport: { request in
+        let route = OwnKeyAnswerRoute(setup: { OwnKeySetup(provider: .cerebras, key: "test-key", model: "test-model") }, lineTransport: { request in
             requests.append(request)
             return lines.response()
         })
@@ -113,8 +113,8 @@ final class MeetingAnswerStreamTransportTests: XCTestCase {
         XCTAssertEqual(lines.readCount, 3)
         let request = try XCTUnwrap(requests.requests.first)
         let value = try body(request)
-        XCTAssertEqual(request.url, LLMProvider.cerebras.endpoint)
-        XCTAssertEqual(value["model"] as? String, LLMProvider.cerebras.model)
+        XCTAssertEqual(request.url, LLMProvider.cerebras.chatEndpoint)
+        XCTAssertEqual(value["model"] as? String, "test-model")
         XCTAssertEqual(value["stream"] as? Bool, true)
         XCTAssertEqual(value["messages"] as? [[String: String]], [
             ["role": "system", "content": "separate system"], ["role": "user", "content": "separate user"]
@@ -123,7 +123,7 @@ final class MeetingAnswerStreamTransportTests: XCTestCase {
 
     func testOwnKey429EndsBeforeReadingAndKeepsRetryAfter() async {
         let lines = StreamLineFake(lines: ["private body"], status: 429, retryAfter: "12")
-        let route = OwnKeyAnswerRoute(apiKey: { "key" }, provider: { .openai }, lineTransport: { _ in lines.response() })
+        let route = OwnKeyAnswerRoute(setup: { OwnKeySetup(provider: .openai, key: "key", model: "test-model") }, lineTransport: { _ in lines.response() })
         let events = await collect(route.stream(system: "s", user: "u", deadlineMs: 6_000,
                                                stopToken: LiveHintsStopToken(), handle: LiveHintsRequestHandle()))
         XCTAssertEqual(events, [end(429, retryAfter: 12)])
@@ -132,12 +132,12 @@ final class MeetingAnswerStreamTransportTests: XCTestCase {
 
     func testOwnKeyJSONFallbackAndMissingTerminal() async {
         let json = StreamLineFake(lines: ["{\"choices\":[{\"message\":{\"content\":\"Whole answer\"}}]}"], contentType: "application/json")
-        let route = OwnKeyAnswerRoute(apiKey: { "key" }, provider: { .openai }, lineTransport: { _ in json.response() })
+        let route = OwnKeyAnswerRoute(setup: { OwnKeySetup(provider: .openai, key: "key", model: "test-model") }, lineTransport: { _ in json.response() })
         let jsonEvents = await collect(route.stream(system: "s", user: "u", deadlineMs: 6_000,
                                                     stopToken: LiveHintsStopToken(), handle: LiveHintsRequestHandle()))
         XCTAssertEqual(jsonEvents, [.delta("Whole answer"), end(200)])
         let missing = StreamLineFake(lines: ["data: {\"choices\":[{\"delta\":{\"content\":\"Partial\"}}]}"])
-        let unfinished = OwnKeyAnswerRoute(apiKey: { "key" }, provider: { .openai }, lineTransport: { _ in missing.response() })
+        let unfinished = OwnKeyAnswerRoute(setup: { OwnKeySetup(provider: .openai, key: "key", model: "test-model") }, lineTransport: { _ in missing.response() })
         let missingEvents = await collect(unfinished.stream(system: "s", user: "u", deadlineMs: 6_000,
                                                             stopToken: LiveHintsStopToken(), handle: LiveHintsRequestHandle()))
         XCTAssertEqual(missingEvents, [.delta("Partial"), end(500)])
@@ -159,7 +159,7 @@ final class MeetingAnswerStreamTransportTests: XCTestCase {
     }
 
     func testInjectedOwnKeyCompletionStaysFakeWhenCardUsesStream() async {
-        let route = OwnKeyAnswerRoute(apiKey: { "key" }, provider: { .openai }, complete: { _, _, _, _ in "Whole fake answer" })
+        let route = OwnKeyAnswerRoute(setup: { OwnKeySetup(provider: .openai, key: "key", model: "test-model") }, complete: { _, _, _ in "Whole fake answer" })
         let events = await collect(route.stream(system: "s", user: "u", deadlineMs: 6_000,
                                                stopToken: LiveHintsStopToken(), handle: LiveHintsRequestHandle()))
         XCTAssertEqual(events, [.delta("Whole fake answer"), end(200, text: "Whole fake answer")])
@@ -172,8 +172,8 @@ final class MeetingAnswerStreamTransportTests: XCTestCase {
             if local {
                 route = LocalAnswerRoute(isReady: { true }, complete: { _, _, _ in try await probe.complete() })
             } else {
-                route = OwnKeyAnswerRoute(apiKey: { "key" }, provider: { .openai },
-                                          complete: { _, _, _, _ in try await probe.complete() })
+                route = OwnKeyAnswerRoute(setup: { OwnKeySetup(provider: .openai, key: "key", model: "test-model") },
+                                          complete: { _, _, _ in try await probe.complete() })
             }
             let deadline = StreamDeadlineGate()
             let source = route.stream(system: "s", user: "u", deadlineMs: 1,
@@ -197,7 +197,7 @@ final class MeetingAnswerStreamTransportTests: XCTestCase {
     }
 
     func testInjectedOwnKeyStreamPreservesProvider429() async {
-        let route: MeetingAnswerRoute = OwnKeyAnswerRoute(apiKey: { "key" }, provider: { .openai }, complete: { _, _, _, _ in
+        let route: MeetingAnswerRoute = OwnKeyAnswerRoute(setup: { OwnKeySetup(provider: .openai, key: "key", model: "test-model") }, complete: { _, _, _ in
             throw ProcessingError.http(status: 429, message: "Rate limited")
         })
         let events = await collect(route.stream(system: "s", user: "u", deadlineMs: 6_000,
@@ -267,7 +267,7 @@ final class MeetingAnswerStreamTransportTests: XCTestCase {
                                      lineTransport: transport)
         let routes: [MeetingAnswerRoute] = [
             ProAnswerRoute(client: client),
-            OwnKeyAnswerRoute(apiKey: { "key" }, provider: { .openai }, lineTransport: transport)
+            OwnKeyAnswerRoute(setup: { OwnKeySetup(provider: .openai, key: "key", model: "test-model") }, lineTransport: transport)
         ]
         for route in routes {
             let events = await collect(route.stream(system: "s", user: "u", deadlineMs: 6_000,
@@ -284,7 +284,7 @@ final class MeetingAnswerStreamTransportTests: XCTestCase {
             let lines = StreamLineFake(lines: [partial, "data: [DONE]"])
             lines.beforeRead = { index in if index == 1 { throw URLError(.timedOut) } }
             let route: MeetingAnswerRoute = ownKey
-                ? OwnKeyAnswerRoute(apiKey: { "key" }, provider: { .openai }, lineTransport: { _ in lines.response() })
+                ? OwnKeyAnswerRoute(setup: { OwnKeySetup(provider: .openai, key: "key", model: "test-model") }, lineTransport: { _ in lines.response() })
                 : ProAnswerRoute(client: pro(lines))
             let events = await collect(route.stream(system: "s", user: "u", deadlineMs: 6_000,
                                                    stopToken: LiveHintsStopToken(), handle: LiveHintsRequestHandle()))
@@ -297,6 +297,136 @@ final class MeetingAnswerStreamTransportTests: XCTestCase {
     private func pro(_ lines: StreamLineFake, requests: StreamRequestRecorder = StreamRequestRecorder()) -> ProAdviceClient {
         ProAdviceClient(licenseKey: { "test-license" }, transport: { _ in throw URLError(.unsupportedURL) },
                         lineTransport: { request in requests.append(request); return lines.response() })
+    }
+
+    // MARK: - TASK-30: each provider's stream
+
+    private func ownKey(_ provider: LLMProvider, _ lines: StreamLineFake,
+                        requests: StreamRequestRecorder = StreamRequestRecorder()) -> OwnKeyAnswerRoute {
+        OwnKeyAnswerRoute(setup: { OwnKeySetup(provider: provider, key: "test-key", model: "test-model") },
+                          lineTransport: { request in requests.append(request); return lines.response() })
+    }
+
+    /// Claude's stream: text deltas, then `message_stop`; pings and block markers carry no text.
+    func testClaudeStreamReadsTextDeltasUntilMessageStop() async throws {
+        let lines = StreamLineFake(lines: [
+            "event: message_start", "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\"}}", "",
+            "event: ping", "data: {\"type\":\"ping\"}",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" there\"}}",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}",
+            "data: {\"type\":\"message_stop\"}",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"late\"}}",
+        ])
+        let requests = StreamRequestRecorder()
+        let events = await collect(ownKey(.anthropic, lines, requests: requests).stream(
+            system: "the system", user: "the user", deadlineMs: 6_000,
+            stopToken: LiveHintsStopToken(), handle: LiveHintsRequestHandle()))
+        XCTAssertEqual(events, [.delta("Hello"), .delta(" there"), end(200)])
+        let request = try XCTUnwrap(requests.requests.first)
+        XCTAssertEqual(request.url, LLMProvider.anthropic.chatEndpoint)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "x-api-key"), "test-key")
+        let value = try body(request)
+        XCTAssertEqual(value["stream"] as? Bool, true)
+        XCTAssertEqual(value["system"] as? String, "the system")
+        XCTAssertEqual(value["model"] as? String, "test-model")
+    }
+
+    func testAClaudeErrorEventFailsTheStream() async {
+        let lines = StreamLineFake(lines: [
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Part\"}}",
+            "event: error", "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}",
+        ])
+        let events = await collect(ownKey(.anthropic, lines).stream(system: "s", user: "u", deadlineMs: 6_000,
+                                                                    stopToken: LiveHintsStopToken(), handle: LiveHintsRequestHandle()))
+        XCTAssertEqual(events, [.delta("Part"), end(500)])
+    }
+
+    /// AIMLAPI ends its stream on a finish reason with no `[DONE]`; that is a finished answer.
+    func testAFinishReasonEndsAnOpenAICompatibleStream() async {
+        let lines = StreamLineFake(lines: [
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Done \"},\"finish_reason\":null}]}",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"here.\"},\"finish_reason\":\"stop\"}]}",
+        ])
+        let events = await collect(ownKey(.aimlapi, lines).stream(system: "s", user: "u", deadlineMs: 6_000,
+                                                                  stopToken: LiveHintsStopToken(), handle: LiveHintsRequestHandle()))
+        XCTAssertEqual(events, [.delta("Done "), .delta("here."), end(200)])
+    }
+
+    /// OpenRouter's keep-alive comments carry nothing; its mid-stream failure ends with finish reason `error`.
+    func testOpenRouterCommentsAreSkippedAndItsErrorFinishFails() async {
+        let lines = StreamLineFake(lines: [
+            ": OPENROUTER PROCESSING", "",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Part\"},\"finish_reason\":null}]}",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":\"error\"}]}",
+        ])
+        let events = await collect(ownKey(.openrouter, lines).stream(system: "s", user: "u", deadlineMs: 6_000,
+                                                                     stopToken: LiveHintsStopToken(), handle: LiveHintsRequestHandle()))
+        XCTAssertEqual(events, [.delta("Part"), end(500)])
+    }
+
+    /// Gemini answers a wrong key with 400: in a stream it is the same refused key (401) as everywhere else.
+    func testGeminisWrongKeyIsAWrongKeyInAStream() async {
+        let lines = StreamLineFake(lines: ["[{", "  \"error\": {\"code\": 400, \"message\": \"Please pass a valid API key\",",
+                                           "  \"status\": \"INVALID_ARGUMENT\"}", "}]"],
+                                   status: 400, contentType: "application/json")
+        let events = await collect(ownKey(.gemini, lines).stream(system: "s", user: "u", deadlineMs: 6_000,
+                                                                 stopToken: LiveHintsStopToken(), handle: LiveHintsRequestHandle()))
+        XCTAssertEqual(events, [end(401)])
+    }
+
+    /// A 400 that is not about the key stays a 400.
+    func testAnOtherBadRequestStaysABadRequestInAStream() async {
+        let lines = StreamLineFake(lines: [#"{"error":{"message":"model not found"}}"#], status: 400,
+                                   contentType: "application/json")
+        let events = await collect(ownKey(.groq, lines).stream(system: "s", user: "u", deadlineMs: 6_000,
+                                                               stopToken: LiveHintsStopToken(), handle: LiveHintsRequestHandle()))
+        XCTAssertEqual(events, [end(400)])
+    }
+
+    /// Codex review 1, P1: a streamed answer tells Settings about the key too — refused (Gemini's 400 included), taken,
+    /// and nothing when the answer says nothing about it or no request was made.
+    func testAStreamedAnswerTellsSettingsAboutTheKey() async {
+        let taken = ["data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}"]
+        let wrongGeminiKey = [#"[{"error":{"code":400,"message":"Please pass a valid API key"}}]"#]
+        let cases: [(LLMProvider, StreamLineFake, [String])] = [
+            (.groq, StreamLineFake(lines: ["{}"], status: 401), ["groq|test-key|refused"]),
+            (.gemini, StreamLineFake(lines: wrongGeminiKey, status: 400), ["gemini|test-key|refused"]),
+            (.groq, StreamLineFake(lines: taken), ["groq|test-key|taken"]),
+            (.groq, StreamLineFake(lines: ["{}"], status: 429), []),
+        ]
+        for (provider, lines, expected) in cases {
+            let reports = KeyReports()
+            let route = OwnKeyAnswerRoute(
+                setup: { OwnKeySetup(provider: provider, key: "test-key", model: "m") },
+                lineTransport: { _ in lines.response() },
+                reportKey: { provider, key, refusal in
+                    reports.append("\(provider.rawValue)|\(key)|\(refusal == nil ? "taken" : "refused")")
+                })
+            _ = await collect(route.stream(system: "s", user: "u", deadlineMs: 6_000,
+                                           stopToken: LiveHintsStopToken(), handle: LiveHintsRequestHandle()))
+            XCTAssertEqual(reports.values, expected, "\(provider)")
+        }
+        let reports = KeyReports()
+        let noKey = OwnKeyAnswerRoute(setup: { nil }, lineTransport: { _ in StreamLineFake(lines: []).response() },
+                                      reportKey: { _, _, _ in reports.append("reported") })
+        _ = await collect(noKey.stream(system: "s", user: "u", deadlineMs: 6_000,
+                                       stopToken: LiveHintsStopToken(), handle: LiveHintsRequestHandle()))
+        XCTAssertEqual(reports.values, [])
+    }
+
+    /// No key for the chosen provider: nothing leaves the app, and it reads as a refused key.
+    func testNoKeyForTheChosenProviderSendsNothing() async {
+        let lines = StreamLineFake(lines: ["data: [DONE]"])
+        let requests = StreamRequestRecorder()
+        let route = OwnKeyAnswerRoute(setup: { nil }, lineTransport: { request in
+            requests.append(request); return lines.response()
+        })
+        let events = await collect(route.stream(system: "s", user: "u", deadlineMs: 6_000,
+                                                stopToken: LiveHintsStopToken(), handle: LiveHintsRequestHandle()))
+        XCTAssertEqual(events, [end(401)])
+        XCTAssertTrue(requests.requests.isEmpty)
     }
 
     private func collect(_ stream: AsyncStream<MeetingAnswerStreamEvent>) async -> [MeetingAnswerStreamEvent] {
@@ -321,6 +451,13 @@ final class MeetingAnswerStreamTransportTests: XCTestCase {
         }
         XCTFail("The fake transport did not reach the expected state")
     }
+}
+
+private final class KeyReports: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [String] = []
+    var values: [String] { lock.withLock { recorded } }
+    func append(_ value: String) { lock.withLock { recorded.append(value) } }
 }
 
 private final class StreamRequestRecorder: @unchecked Sendable {

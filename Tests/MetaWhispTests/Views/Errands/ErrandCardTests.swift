@@ -63,6 +63,24 @@ final class ErrandCardTests: XCTestCase {
         XCTAssertFalse(working.hasEnded, "a running errand's card has no close and never fades")
     }
 
+    /// TASK-3.12 — an errand in an app's window names that app wherever a browser errand names Chrome: while it
+    /// works, and once it ended — also when it ended before it said it works. No Chrome tab is involved.
+    func testAnErrandInAnAppsWindowNamesThatAppNotChrome() {
+        let inNotes = ErrandCard(id: id, app: "Notes")
+        let working = inNotes.showing(.working(title: "Write the numbers", done: 0, wanted: nil))
+        XCTAssertEqual(working.label, "Working")
+        XCTAssertEqual(working.source, "Notes")
+        XCTAssertEqual(working.title, "Write the numbers")
+        XCTAssertEqual(labels(working), ["Stop", "Stop all"])
+        for ending in [ErrandRecord.Ending.stopped, .notFinished, .stuck, .ceiling, .done, .failed] {
+            let outcome = ErrandOutcome(ending: ending, answer: nil, sources: [], sheet: nil, rows: 0)
+            XCTAssertEqual(working.showing(.finished(outcome)).source, "Notes", "\(ending)")
+            XCTAssertEqual(inNotes.showing(.finished(outcome)).source, "Notes", "\(ending), ended before it worked")
+        }
+        // A browser errand's card is as it was.
+        XCTAssertEqual(card(.working(title: "Find shops", done: 0, wanted: nil)).source, "Chrome · background tab")
+    }
+
     /// The board's title lists the form's fields ("…: name, email, company,
     /// message?"). The request names none — it holds the send button, the
     /// page and the time — so the card asks the board's question without the

@@ -87,26 +87,60 @@ struct WindowKeyFocus {
     let protected: Bool
 }
 
+/// What the user's own words may open on the chord rail, once (TASK-3.3; owner, 2026-12-03): quitting the app the
+/// errand is in, or closing its window; and saving its document (owner, 2026-12-09, after live run J12 saved unasked).
+enum WindowCommit: Hashable, Sendable {
+    case quit, close, save
+
+    /// The chords that are this commit: an app's menu binds its item to one of them.
+    var chords: [String] {
+        switch self {
+        case .quit: ["Cmd+Q"]
+        case .close: ["Cmd+W", "Cmd+Shift+W"]
+        case .save: ["Cmd+S"]
+        }
+    }
+
+    /// A quit or a close ends or closes what it was chosen in; a save leaves the window where it was.
+    var endsWhereChosen: Bool { self != .save }
+}
+
 enum WindowKeyRails {
+    /// The commit a chord is, if the user's words can open it: ⌘Q quits; ⌘W and ⇧⌘W close. With any other modifier
+    /// the same key is another act — log out, lock the screen, close all — and never opens.
+    static func commit(of key: WindowKeyStroke) -> WindowCommit? {
+        commit(code: Int(key.keyCode), shift: key.flags.contains(.maskShift),
+               plainCommand: key.flags.subtracting(.maskShift) == .maskCommand)
+    }
+
+    private static func commit(code: Int, shift: Bool, plainCommand: Bool) -> WindowCommit? {
+        guard plainCommand else { return nil }
+        if code == kVK_ANSI_Q { return shift ? nil : .quit }
+        if code == kVK_ANSI_S { return shift ? nil : .save }
+        return code == kVK_ANSI_W ? .close : nil
+    }
+
     private static let navigation: Set<Int> = [
         kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow, kVK_PageUp, kVK_PageDown,
         kVK_Home, kVK_End, kVK_Escape, kVK_Tab,
     ]
     private static let playerRoles: Set<String> = ["AXWebArea", "AXGroup", "AXVideo", "AXLayoutArea"]
     private static let blockedCommandKeys: Set<Int> = [
-        kVK_ANSI_Q, kVK_ANSI_W, kVK_ANSI_V, kVK_ANSI_X, kVK_ANSI_Z,
+        kVK_ANSI_Q, kVK_ANSI_W, kVK_ANSI_S, kVK_ANSI_V, kVK_ANSI_X, kVK_ANSI_Z,
         kVK_Delete, kVK_ForwardDelete, kVK_Return,
     ]
 
-    static func permitsMenuShortcut(_ key: WindowKeyStroke) -> Bool {
+    static func permitsMenuShortcut(_ key: WindowKeyStroke, allowing commits: Set<WindowCommit> = []) -> Bool {
         let code = Int(key.keyCode)
+        if let commit = commit(of: key), commits.contains(commit) { return true }
         return key.flags.contains(.maskCommand) && !blockedCommandKeys.contains(code)
             && !(code == kVK_Escape && key.flags.contains(.maskAlternate))
     }
 
     /// Whether a menu item's own key equivalent is one this rail never posts in a chord: choosing that item by its
-    /// path is the same act (quit, close, paste, cut, undo, delete, return, force quit), so it stays the user's too.
-    static func blocksMenuItem(_ binding: WindowMenuShortcut) -> Bool {
+    /// path is the same act (quit, close, save, paste, cut, undo, delete, return, force quit), so it stays the user's
+    /// too — but for the quit, the close or the save the user's own words asked for (`commits`, TASK-3.3).
+    static func blocksMenuItem(_ binding: WindowMenuShortcut, allowing commits: Set<WindowCommit> = []) -> Bool {
         var codes: [Int] = binding.virtualKey.map { [$0] } ?? []
         switch binding.character {
         case "\r", "\n", "\u{3}": codes.append(kVK_Return)
@@ -116,8 +150,15 @@ enum WindowKeyRails {
         case let character?: if let stroke = WindowKeyStroke(character) { codes.append(Int(stroke.keyCode)) }
         case nil: break
         }
+        // The menu's own flags: 1 Shift, 2 Option, 4 Control, 8 no Command.
         let option = binding.modifiers & 2 != 0
-        return codes.contains { blockedCommandKeys.contains($0) || ($0 == kVK_Escape && option) }
+        let shift = binding.modifiers & 1 != 0, plainCommand = binding.modifiers & ~1 == 0
+        return codes.contains { code in
+            if let commit = commit(code: code, shift: shift, plainCommand: plainCommand), commits.contains(commit) {
+                return false
+            }
+            return blockedCommandKeys.contains(code) || (code == kVK_Escape && option)
+        }
     }
 
     static func isPlayerShortcut(_ key: WindowKeyStroke) -> Bool {

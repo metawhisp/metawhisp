@@ -106,6 +106,13 @@ struct WindowTarget: Equatable, Sendable {
         guard let running = NSRunningApplication(processIdentifier: pid), !running.isTerminated else { return false }
         return running.launchDate == launched
     }
+
+    /// What `stillRuns` is made of, for the log when an errand finds its app gone: numbers only.
+    var runsDetail: String {
+        let app = NSRunningApplication(processIdentifier: pid)
+        return "found=\(app == nil ? 0 : 1) terminated=\(app?.isTerminated == true ? 1 : 0) "
+            + "same launch=\(app?.launchDate == launched ? 1 : 0)"
+    }
 }
 
 /// An explicit open uses the resolved installation and reuses an existing process when one was identified.
@@ -263,6 +270,14 @@ struct WindowPressOrigin: Sendable {
     var pointerAddress: String? = nil
     var visualWebArea: UserWindowRef? = nil
     var visualPoint: CGPoint? = nil
+    /// The commits the user's words opened for this act (TASK-3.3): none unless the errand's authority names one.
+    var commits: Set<WindowCommit> = []
+}
+
+/// An app open on the computer, as the user's words are matched to it (TASK-3.3).
+struct WindowOpenApp: Equatable, Sendable {
+    let name: String
+    let pid: pid_t
 }
 
 /// How a paste went (review: what was sent is never mistaken for what was not).
@@ -296,16 +311,23 @@ protocol WindowDriver: WindowTypingHands {
     func menuOnlyAvailable(_ target: WindowTarget) async -> Bool
     /// The app's windows now: what a window the errand's own act opens is told apart by.
     func windows(of target: WindowTarget) async -> [UserWindowRef]
+    /// Whether the window is no more, on its own answer: a list that could not be read proves nothing.
+    func windowClosed(_ window: UserWindowRef, of target: WindowTarget) async -> Bool
     /// A window's document now: a page's address, else its title.
     func document(of window: UserWindowRef?, in target: WindowTarget) async -> String?
+    func confirmsWriteDocument(_ expected: String, in window: UserWindowRef, of target: WindowTarget) async -> Bool
     /// Whether the target's app still runs — the same process, launched at the same time.
     func runs(_ target: WindowTarget) -> Bool
     /// The process of the app in front.
     func frontmost() -> pid_t?
     func appName(of pid: pid_t) -> String?
+    /// The apps open now that the computer may work in: what a quit or a close the user asked for is bound to.
+    func openApps() -> [WindowOpenApp]
     func bringForward(_ pid: pid_t) async -> Bool
     func userInteracted(since start: TimeInterval) -> Bool
     func openApp(named name: String, from target: WindowTarget, startedAt: TimeInterval) async -> WindowTarget?
+    /// Whether the app of that name is one the computer never works in (`WindowInventory`): asked before it is opened.
+    func protects(appNamed name: String) -> Bool
     func previewWindow(_ destination: WindowDestination) async -> WindowPreview?
     func matchesPreview(_ preview: WindowPreview) async -> Bool
     func playbackSample(_ timeline: WindowHandle, control: WindowHandle, in target: WindowTarget,
@@ -331,6 +353,12 @@ protocol WindowDriver: WindowTypingHands {
 }
 
 extension WindowDriver {
+    func protects(appNamed name: String) -> Bool { false }
+    func windowClosed(_ window: UserWindowRef, of target: WindowTarget) async -> Bool { false }
+    func openApps() -> [WindowOpenApp] { [] }
+    func confirmsWriteDocument(_ expected: String, in window: UserWindowRef, of target: WindowTarget) async -> Bool {
+        await document(of: window, in: target) == expected
+    }
     func previewWindow(_ destination: WindowDestination) async -> WindowPreview? { nil }
     func matchesPreview(_ preview: WindowPreview) async -> Bool { false }
     func playbackSample(_ timeline: WindowHandle, control: WindowHandle, in target: WindowTarget,
@@ -462,9 +490,24 @@ final class AXWindowDriver: WindowDriver {
         }.value
     }
 
+    func windowClosed(_ window: UserWindowRef, of target: WindowTarget) async -> Bool {
+        await Task.detached(priority: .userInitiated) {
+            var role: CFTypeRef?
+            _ = AXUIElementSetMessagingTimeout(window.element, WindowReader.keyMessagingTimeout)
+            return AXUIElementCopyAttributeValue(window.element, kAXRoleAttribute as CFString, &role) == .invalidUIElement
+        }.value
+    }
+
     func document(of window: UserWindowRef?, in target: WindowTarget) async -> String? {
         guard let element = window?.element else { return nil }
         return await Task.detached(priority: .userInitiated) { WindowReader.document(of: element) }.value
+    }
+
+    func confirmsWriteDocument(_ expected: String, in window: UserWindowRef, of target: WindowTarget) async -> Bool {
+        if expected.isEmpty {
+            return await WindowTarget.captureDocument(of: window, allowingUntitledNative: true) == expected
+        }
+        return await document(of: window, in: target) == expected
     }
 
     func runs(_ target: WindowTarget) -> Bool { target.stillRuns }
@@ -472,6 +515,14 @@ final class AXWindowDriver: WindowDriver {
     func frontmost() -> pid_t? { NSWorkspace.shared.frontmostApplication?.processIdentifier }
 
     func appName(of pid: pid_t) -> String? { WindowTarget.of(pid: pid)?.app }
+
+    func openApps() -> [WindowOpenApp] {
+        NSWorkspace.shared.runningApplications.filter {
+            $0.activationPolicy == .regular && !$0.isTerminated
+                && $0.processIdentifier != ProcessInfo.processInfo.processIdentifier
+                && WindowInventory.mayList(bundleID: $0.bundleIdentifier)
+        }.compactMap { app in app.localizedName.map { WindowOpenApp(name: $0, pid: app.processIdentifier) } }
+    }
 
     func bringForward(_ pid: pid_t) async -> Bool {
         guard !Task.isCancelled, !IsSecureEventInputEnabled(),
@@ -493,6 +544,19 @@ final class AXWindowDriver: WindowDriver {
                                      .rightMouseDragged, .otherMouseDragged, .scrollWheel]
         let age = events.map { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }.min() ?? 0
         return !age.isFinite || age <= ProcessInfo.processInfo.systemUptime - start
+    }
+
+    func protects(appNamed name: String) -> Bool {
+        let requested = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !requested.isEmpty, requested.count <= 120, !requested.contains("/"), !requested.contains("\\") else { return false }
+        // The app as `openApp` would find it: one that runs under that name, else the one installed under it.
+        let running = NSWorkspace.shared.runningApplications.filter { app in
+            [app.localizedName, app.bundleIdentifier].compactMap { $0 }.contains {
+                $0.localizedCaseInsensitiveCompare(requested) == .orderedSame
+            }
+        }.compactMap(\.bundleIdentifier)
+        let installed = appURL(named: requested).flatMap { Bundle(url: $0)?.bundleIdentifier }
+        return (running + [installed].compactMap { $0 }).contains { !WindowInventory.mayList(bundleID: $0) }
     }
 
     func openApp(named name: String, from target: WindowTarget, startedAt: TimeInterval) async -> WindowTarget? {
@@ -851,9 +915,25 @@ final class AXWindowDriver: WindowDriver {
         return UserWindowRef(element: window)
     }
 
-    private struct ComputerFocus: Equatable, Sendable {
+    struct ComputerFocus: Equatable, Sendable {
         let window: UserWindowRef
         let surface: UserWindowRef
+    }
+
+    /// What the landing rule reads of the app: live, or given in a test of the rule itself.
+    struct LandingReaders: Sendable {
+        let focus: @Sendable (pid_t) -> ComputerFocus?
+        let listed: @Sendable (pid_t) -> [WindowInventory.Record]?
+        let bounds: @Sendable (UserWindowRef) -> CGRect?
+        /// How long a press's focus is watched for the app to move it, and how long a new window it focused is
+        /// waited for in the window server's list: ceilings, past which a focus that stayed is a plain press and an
+        /// unlisted window is unconfirmed.
+        var settle: Duration = .milliseconds(1_000)
+        var listWait: Duration = .milliseconds(500)
+
+        static let live = LandingReaders(focus: { AXWindowDriver.computerFocus($0) },
+                                         listed: { AXWindowDriver.desktopRecords(ownedBy: $0) },
+                                         bounds: { WindowReader.bounds(of: $0.element) })
     }
 
     private nonisolated static func computerFocus(_ pid: pid_t) -> ComputerFocus? {
@@ -1136,7 +1216,6 @@ final class AXWindowDriver: WindowDriver {
         }
         let outcome = await withTaskGroup(of: PressOutcome.self) { group in
             group.addTask(priority: .userInitiated) {
-                let pressed = PressOutcome.pressed(direct: true)
                 func stillInApp() -> Bool {
                     !Task.isCancelled && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
                         && target.stillRuns && !Self.hardwareInput(since: origin.startedAt) && !IsSecureEventInputEnabled()
@@ -1153,34 +1232,81 @@ final class AXWindowDriver: WindowDriver {
                 guard result == .success else {
                     return result == .cannotComplete ? .unconfirmedAfterPress : .notPressed("the app did not confirm the press.")
                 }
-                guard stillInApp(), let afterFocus = Self.computerFocus(pid) else { return .unconfirmedAfterPress }
-                if afterFocus == beforeFocus { return pressed }
-                var destination = target
-                destination.window = afterFocus.surface
-                if afterFocus.window == beforeFocus.window {
-                    guard stillInApp() else { return .unconfirmedAfterPress }
-                    return .pressed(transition: destination, direct: true)
-                }
-                guard let before = previousRecords, let previousBounds,
-                      before.filter({ $0.bounds == previousBounds }).count == 1,
-                      let bounds = WindowReader.bounds(of: afterFocus.window.element) else { return .unconfirmedAfterPress }
-                // AX may see the result before the window server lists it. Keep checking only that same candidate.
-                for attempt in 0..<3 {
-                    guard stillInApp(), Self.computerFocus(pid) == afterFocus,
-                          let after = Self.desktopRecords(ownedBy: pid) else { return .unconfirmedAfterPress }
-                    let matches = after.filter { $0.bounds == bounds }
-                    if matches.isEmpty, attempt < 2 {
-                        try? await Task.sleep(for: .milliseconds(20))
-                        continue
-                    }
-                    guard matches.count == 1, let record = matches.first,
-                          !before.contains(where: { $0.id == record.id }), stillInApp() else { return .unconfirmedAfterPress }
-                    return .pressed(transition: destination, direct: true)
-                }
-                return .unconfirmedAfterPress
+                return await Self.landing(of: target, from: beforeFocus, records: previousRecords, bounds: previousBounds,
+                                          stillInApp: stillInApp, readers: .live)
             }
             return await group.next() ?? .notPressed("stopped.")
         }
+        return await withLandingDocument(outcome, from: origin)
+    }
+
+    /// Where the app's focus went after the errand's own press or menu command: still the surface it left, another
+    /// surface of the same window (a sheet), or one new window of the app that the window server lists now and did not
+    /// list before. Anything else is unconfirmed. One rule for both, because a menu command opens windows as a press
+    /// does (live run J11, 2026-12-08: File > New opened Untitled and the errand ended at its next act).
+    private nonisolated static func landing(of target: WindowTarget, from beforeFocus: ComputerFocus,
+                                            records previousRecords: [WindowInventory.Record]?,
+                                            bounds previousBounds: CGRect?, stillInApp: () -> Bool,
+                                            readers: LandingReaders) async -> PressOutcome {
+        let pid = target.pid
+        guard stillInApp(), var afterFocus = readers.focus(pid) else { return .unconfirmedAfterPress }
+        // An app acts on a press after the press returned: TextEdit focused File > New's window 410–435 ms after its
+        // press returned (live J11 rerun, 2026-12-09). The focus is watched until it moves, up to `settle` (one poll
+        // past it at most). Accepted trade-off (reviews of 4e6bc40): a window the same app opens by itself within
+        // that second, with no input from the user, is taken for the press's; it must still be newly listed, alone at
+        // its bounds, and its document is read again before the errand goes on there.
+        let pressed = ContinuousClock.now
+        while afterFocus == beforeFocus, ContinuousClock.now < pressed + readers.settle {
+            try? await Task.sleep(for: landingPoll)
+            guard stillInApp(), let focus = readers.focus(pid) else { return .unconfirmedAfterPress }
+            afterFocus = focus
+        }
+        if afterFocus == beforeFocus { return .pressed(direct: true) }
+        var destination = target
+        destination.window = afterFocus.surface
+        if afterFocus.window == beforeFocus.window {
+            guard stillInApp() else { return .unconfirmedAfterPress }
+            return .pressed(transition: destination, direct: true)
+        }
+        guard let before = previousRecords, let previousBounds,
+              before.filter({ $0.bounds == previousBounds }).count == 1,
+              let bounds = readers.bounds(afterFocus.window) else { return .unconfirmedAfterPress }
+        // AX may see the result before the window server lists it (30–80 ms later in the same run). Keep checking only
+        // that same candidate, up to `listWait`.
+        let focused = ContinuousClock.now
+        while true {
+            guard stillInApp(), readers.focus(pid) == afterFocus,
+                  let after = readers.listed(pid) else { return .unconfirmedAfterPress }
+            let matches = after.filter { $0.bounds == bounds }
+            if matches.isEmpty, ContinuousClock.now < focused + readers.listWait {
+                try? await Task.sleep(for: landingPoll)
+                continue
+            }
+            guard matches.count == 1, let record = matches.first,
+                  !before.contains(where: { $0.id == record.id }), stillInApp() else { return .unconfirmedAfterPress }
+            return .pressed(transition: destination, direct: true)
+        }
+    }
+
+    private nonisolated static let landingPoll: Duration = .milliseconds(25)
+
+    /// After a command chosen from a window's menu: where it landed, by the press's rule. A quit or a close ends or
+    /// closes what it was chosen in, and its own check tells how it went (the app gone or another window in front is
+    /// its success, never an unconfirmed landing); a save does neither and lands as any command. A menu-only app has no
+    /// window to compare with: a plain press.
+    nonisolated static func afterMenuCommand(_ chosen: PressOutcome, from origin: WindowPressOrigin,
+                                             focus initial: ComputerFocus?, records: [WindowInventory.Record]?,
+                                             bounds: CGRect?, stillInApp: () -> Bool,
+                                             readers: LandingReaders = .live) async -> PressOutcome {
+        guard case .pressed = chosen, !origin.commits.contains(where: \.endsWhereChosen), let initial else { return chosen }
+        return await landing(of: origin.target, from: initial, records: records, bounds: bounds,
+                             stillInApp: stillInApp, readers: readers)
+    }
+
+    /// A landing in another surface carries that surface's document, read while the focus still holds it.
+    private func withLandingDocument(_ outcome: PressOutcome, from origin: WindowPressOrigin) async -> PressOutcome {
+        let target = origin.target
+        let pid = target.pid
         guard case .pressed(let transition?, _) = outcome, let window = transition.window else { return outcome }
         guard let document = await WindowTarget.captureDocument(of: window, allowingUntitledNative: true),
               await Task.detached(priority: .userInitiated, operation: { Self.computerFocus(pid)?.surface }).value == window,
@@ -1248,7 +1374,7 @@ final class AXWindowDriver: WindowDriver {
         let expected = origin.surface.window
         guard (expected == nil) == target.menuOnly, origin.surface.pid == pid, origin.surface.launched == target.launched,
               WindowInventory.mayList(bundleID: target.bundleID) else { return .notPressed("the origin window changed.") }
-        return await withTaskGroup(of: PressOutcome.self) { group in
+        let outcome = await withTaskGroup(of: PressOutcome.self) { group in
             group.addTask(priority: .userInitiated) {
                 func ownsApp() -> Bool {
                     Self.ownsMenuApp(origin)
@@ -1260,7 +1386,14 @@ final class AXWindowDriver: WindowDriver {
                 } else {
                     guard Self.hasNoAXWindow(pid) else { return .notPressed("the app now exposes a window.") }
                 }
-                return await WindowMenu.choose(path, pid: pid, ownsApp: ownsApp) { menuIsOpen in
+                var previousRecords: [WindowInventory.Record]?
+                var previousBounds: CGRect?
+                let chosen = await WindowMenu.choose(path, pid: pid, allowing: origin.commits, ownsApp: ownsApp, beforePress: {
+                    // What the landing is compared with, read as a press reads it: just before the last checks and the item.
+                    guard let initial else { return }
+                    previousRecords = Self.desktopRecords(ownedBy: pid)
+                    previousBounds = WindowReader.bounds(of: initial.window.element)
+                }) { menuIsOpen in
                     guard ownsApp() else { return false }
                     guard let initial else { return Self.hasNoAXWindow(pid) }
                     if !menuIsOpen { return Self.computerFocus(pid) == initial }
@@ -1271,16 +1404,20 @@ final class AXWindowDriver: WindowDriver {
                     let window = UserWindowRef(element: reported)
                     return window == initial.window || window == initial.surface
                 }
+                // A command from a window's menu lands where a press would: the same rule tells where it went.
+                return await Self.afterMenuCommand(chosen, from: origin, focus: initial, records: previousRecords,
+                                                   bounds: previousBounds) { !Task.isCancelled && ownsApp() }
             }
             return await group.next() ?? .notPressed("stopped.")
         }
+        return await withLandingDocument(outcome, from: origin)
     }
 
     func resolveMenuShortcut(_ key: WindowKeyStroke, from origin: WindowPressOrigin) async -> WindowMenuPath? {
         let target = origin.target
         let pid = target.pid
         let expected = origin.surface.window
-        guard WindowKeyRails.permitsMenuShortcut(key), (expected == nil) == target.menuOnly,
+        guard WindowKeyRails.permitsMenuShortcut(key, allowing: origin.commits), (expected == nil) == target.menuOnly,
               origin.surface.pid == pid, origin.surface.launched == target.launched,
               WindowInventory.mayList(bundleID: target.bundleID) else { return nil }
         return await withTaskGroup(of: WindowMenuPath?.self) { group in
@@ -1290,7 +1427,8 @@ final class AXWindowDriver: WindowDriver {
                     return Self.hasNoAXWindow(pid)
                 }
                 guard Self.ownsMenuApp(origin), stillOwnsSurface(),
-                      let found = WindowMenu.shortcutPath(key, pid: pid, ownsApp: { Self.ownsMenuApp(origin) }),
+                      let found = WindowMenu.shortcutPath(key, pid: pid, allowing: origin.commits,
+                                                          ownsApp: { Self.ownsMenuApp(origin) }),
                       stillOwnsSurface(), Self.ownsMenuApp(origin), !Task.isCancelled else { return nil }
                 return found
             }

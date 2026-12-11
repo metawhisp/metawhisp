@@ -47,6 +47,10 @@ enum ScreenAgentTimingPolicy {
     /// than delivered.
     static let endToEndDeadline: TimeInterval = 10
 
+    /// How long the user must stay in a newly opened window, without a break,
+    /// before a screen hint may run for it. One run per arrival.
+    static let hintDwellSeconds: TimeInterval = 30
+
     /// Oldest capture a comment may still be delivered about.
     ///
     /// Staleness is primarily the context-ID check — switching windows retires

@@ -47,7 +47,7 @@ final class ExtractorPromptCharacterizationTests: XCTestCase {
     """
 
     func testTaskPromptOnTheCloudRoutesIsUnchanged() {
-        for route in [ExtractionRoute.pro(licenseKey: "k"), .byok] {
+        for route in [TextRoute.pro(licenseKey: "k"), .ownKey(.testSetup)] {
             let prompt = TaskExtractor().buildPrompt(fragments: fragments, existing: existingTasks(),
                                                      startedAt: started, source: .dictation,
                                                      route: route, now: now, timeZone: utc)
@@ -66,7 +66,7 @@ final class ExtractorPromptCharacterizationTests: XCTestCase {
     func testTaskPromptForACallSaysItIsACall() {
         let prompt = TaskExtractor().buildPrompt(fragments: ["Me: Hi.\nThem: I'll send the deck."], existing: [],
                                                  startedAt: started, source: .call,
-                                                 route: .byok, now: now, timeZone: utc)
+                                                 route: .ownKey(.testSetup), now: now, timeZone: utc)
         XCTAssertEqual(prompt, """
         SOURCE: call
         Conversation started_at: 2026-11-01T09:00:00Z
@@ -101,7 +101,7 @@ final class ExtractorPromptCharacterizationTests: XCTestCase {
     }
 
     func testMemoryPromptOnTheCloudRoutesIsUnchanged() {
-        for route in [ExtractionRoute.pro(licenseKey: "k"), .byok] {
+        for route in [TextRoute.pro(licenseKey: "k"), .ownKey(.testSetup)] {
             let prompt = MemoryExtractor().buildPrompt(fragments: fragments, existing: existingMemories(),
                                                        route: route)
             XCTAssertEqual(prompt, expectedMemoryPrompt, "\(route)")

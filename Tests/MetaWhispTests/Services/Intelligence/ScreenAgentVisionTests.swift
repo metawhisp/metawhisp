@@ -325,4 +325,36 @@ final class ScreenAgentVisionTests: XCTestCase {
                 facts: facts)
         }
     }
+
+    // MARK: - counting
+
+    /// A frame that left the machine is a paid request, whatever came back.
+    func testASentFrameIsCountedOnceEvenWhenTheAnswerIsDiscarded() async {
+        let cache = ScreenAgentFrameCache()
+        cache.store(contextID: ctxA, jpeg: Data([1]), generation: 1)
+        let transport = FakeTransport(respondWith: ctxB)   // answer rejected as stale
+        let client = ScreenAgentVisionClient(transport: transport, cache: cache)
+        var sent = 0
+        let outcome = await client.analyzeCurrentFrame(
+            contextID: ctxA, visualConsentGranted: { true }, isStillCurrent: { true },
+            requestSent: { sent += 1 })
+        XCTAssertEqual(outcome, .stale)
+        XCTAssertEqual(transport.calls, 1)
+        XCTAssertEqual(sent, 1)
+    }
+
+    /// Nothing left the machine: nothing to count.
+    func testAFrameThatNeverLeftIsNotCounted() async {
+        let cache = ScreenAgentFrameCache()
+        cache.store(contextID: ctxA, jpeg: Data([1]), generation: 1)
+        let transport = FakeTransport(respondWith: ctxA)
+        let client = ScreenAgentVisionClient(transport: transport, cache: cache)
+        var sent = 0
+        let outcome = await client.analyzeCurrentFrame(
+            contextID: ctxA, visualConsentGranted: { false }, isStillCurrent: { true },
+            requestSent: { sent += 1 })
+        XCTAssertEqual(outcome, .notEligible)
+        XCTAssertEqual(sent, 0)
+    }
 }
+

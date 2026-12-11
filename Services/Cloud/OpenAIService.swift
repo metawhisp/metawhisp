@@ -1,92 +1,38 @@
 import Foundation
 
-/// LLM provider configuration.
-enum LLMProvider: String, CaseIterable, Identifiable {
-    case openai = "openai"
-    case cerebras = "cerebras"
-
-    var id: String { rawValue }
-
-    var displayName: String {
-        switch self {
-        case .openai: "OpenAI"
-        case .cerebras: "Cerebras"
-        }
-    }
-
-    var subtitle: String {
-        switch self {
-        case .openai: "GPT-4o-mini · reliable · ~1s"
-        case .cerebras: "Qwen 3 235B · fast · great multilingual"
-        }
-    }
-
-    var endpoint: URL {
-        switch self {
-        case .openai: URL(string: "https://api.openai.com/v1/chat/completions")!
-        case .cerebras: URL(string: "https://api.cerebras.ai/v1/chat/completions")!
-        }
-    }
-
-    var model: String {
-        switch self {
-        case .openai: "gpt-4o-mini"
-        case .cerebras: "qwen-3-235b-a22b-instruct-2507"
-        }
-    }
-}
-
-/// Lightweight OpenAI-compatible Chat Completions client supporting multiple providers.
+/// The client for the user's own key: one request to the provider the user chose, in that provider's format
+/// (`LLMProvider`), and its answer or its refusal read back.
 actor OpenAIService {
     typealias Transport = @Sendable (URLRequest) async throws -> (Data, URLResponse)
+    /// What a request learned about the key: the provider refused it (with its message), or took it (nil).
+    typealias KeyReport = @Sendable (_ provider: LLMProvider, _ key: String, _ refusal: String?) async -> Void
 
     private let transport: Transport
+    private let reportKey: KeyReport
+
+    /// Settings shows what the last request learned about the key (`OwnKeyHealth`).
+    static let liveKeyReport: KeyReport = { provider, key, refusal in
+        await MainActor.run { OwnKeyHealth.shared.record(provider, key: key, refusedWith: refusal) }
+    }
 
     init(transport: @escaping Transport = { request in
         try await URLSession.shared.data(for: request)
-    }) {
+    }, reportKey: @escaping KeyReport = OpenAIService.liveKeyReport) {
         self.transport = transport
+        self.reportKey = reportKey
     }
 
-    struct Response: Decodable {
-        struct Choice: Decodable {
-            struct Message: Decodable { let content: String }
-            let message: Message
-        }
-        let choices: [Choice]
-    }
-
-    struct APIError: Decodable {
-        struct ErrorBody: Decodable { let message: String }
-        let error: ErrorBody
-    }
-
-    /// Send a system+user prompt to the configured LLM provider. Returns the assistant reply.
-    func complete(system: String, user: String, apiKey: String, provider: LLMProvider = .openai) async throws -> String {
-        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    /// Send a system+user prompt with the user's own key. Returns the assistant reply.
+    func complete(system: String, user: String, setup: OwnKeySetup) async throws -> String {
+        let provider = setup.provider
+        let key = setup.key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else {
             NSLog("[LLM] ❌ No API key for %@", provider.displayName)
             throw ProcessingError.noAPIKey
         }
 
-        NSLog("[LLM] Sending to %@ (%@): keyLen=%d", provider.displayName, provider.model, key.count)
-
-        var request = URLRequest(url: provider.endpoint)
-        request.httpMethod = "POST"
-        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.timeoutInterval = 30
-
-        let body: [String: Any] = [
-            "model": provider.model,
-            "temperature": 0.3,
-            "max_tokens": 4096,
-            "messages": [
-                ["role": "system", "content": system],
-                ["role": "user", "content": user],
-            ],
-        ]
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        NSLog("[LLM] Sending to %@ (%@): keyLen=%d", provider.displayName, setup.model, key.count)
+        let request = try provider.chatRequest(system: system, user: user, key: key, model: setup.model, stream: false)
 
         let start = CFAbsoluteTimeGetCurrent()
         let (data, httpResponse) = try await transport(request)
@@ -95,33 +41,45 @@ actor OpenAIService {
         if let http = httpResponse as? HTTPURLResponse {
             NSLog("[LLM] %@ HTTP %d (%.0fms)", provider.displayName, http.statusCode, elapsed)
             if http.statusCode != 200 {
-                let bodyStr = String(data: data, encoding: .utf8) ?? "(unreadable)"
-                NSLog("[LLM] ❌ error body: %d chars (content not logged)", bodyStr.count)
-                if let apiErr = try? JSONDecoder().decode(APIError.self, from: data) {
-                    throw ProcessingError.http(status: Self.status(http.statusCode, message: apiErr.error.message),
-                                               message: apiErr.error.message,
-                                               retryAfter: ProAdviceClient.retryAfterSeconds(http))
+                NSLog("[LLM] ❌ error body: %d bytes (content not logged)", data.count)
+                let failure = Self.failure(status: http.statusCode, body: data, retryAfter: ProAdviceClient.retryAfterSeconds(http))
+                if failure.isWrongKey, case let .http(_, message, _) = failure {
+                    await reportKey(provider, key, message)
                 }
-                throw ProcessingError.http(status: http.statusCode, message: "HTTP \(http.statusCode)",
-                                           retryAfter: ProAdviceClient.retryAfterSeconds(http))
+                throw failure
             }
+            await reportKey(provider, key, nil)
         }
 
-        let decoded = try JSONDecoder().decode(Response.self, from: data)
-        guard let text = decoded.choices.first?.message.content else {
-            NSLog("[LLM] ❌ Empty response (no choices)")
-            throw ProcessingError.emptyResponse
+        let text: String
+        do {
+            text = try provider.answerText(data)
+        } catch {
+            NSLog("[LLM] ❌ %@ answered with no text", provider.displayName)
+            throw error
         }
         NSLog("[LLM] ✅ %@ returned %d chars in %.0fms", provider.displayName, text.count, elapsed)
-        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text
+    }
+
+    /// A refusal as one error, its status read the same way for every provider.
+    static func failure(status: Int, body: Data, retryAfter: TimeInterval?) -> ProcessingError {
+        guard let message = LLMProvider.errorMessage(body) else {
+            return .http(status: status, message: "HTTP \(status)", retryAfter: retryAfter)
+        }
+        return .http(status: Self.status(status, message: message), message: message, retryAfter: retryAfter)
     }
 
     /// ITER-075 step 1 (1.5) — OpenAI answers 429 "Request too large for … on
     /// tokens per min" when one request is over the key's per-minute limit.
     /// That request can never go through, so it reads as 413 (too large), not
     /// as a rate limit to wait out.
+    /// TASK-30 — Gemini answers a wrong key with 400 "Please pass a valid API key"; it reads as 401, the status every
+    /// other provider gives a wrong key, so a wrong key is one thing wherever it comes from.
     static func status(_ status: Int, message: String) -> Int {
-        status == 429 && message.localizedCaseInsensitiveContains("request too large") ? 413 : status
+        if status == 429 && message.localizedCaseInsensitiveContains("request too large") { return 413 }
+        if status == 400 && message.localizedCaseInsensitiveContains("api key") { return 401 }
+        return status
     }
 }
 
@@ -134,6 +92,8 @@ enum ProcessingError: LocalizedError {
     /// status, so a caller can tell an outage from a request that failed.
     case http(status: Int, message: String, retryAfter: TimeInterval? = nil)
     case emptyResponse
+    /// TASK-26 — the plan does not open it, or its limit is used up: the server's own words.
+    case planRefused(String)
 
     var errorDescription: String? {
         switch self {
@@ -141,6 +101,13 @@ enum ProcessingError: LocalizedError {
         case .apiError(let msg): "LLM error: \(msg)"
         case .http(_, let msg, _): "LLM error: \(msg)"
         case .emptyResponse: "Empty response from LLM."
+        case .planRefused(let words): words
         }
+    }
+
+    /// TASK-30 — the provider did not take the key: wrong, revoked or expired.
+    var isWrongKey: Bool {
+        if case .http(401, _, _) = self { return true }
+        return false
     }
 }

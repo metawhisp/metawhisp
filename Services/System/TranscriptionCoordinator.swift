@@ -136,8 +136,12 @@ final class TranscriptionCoordinator: ObservableObject {
     }
     private var captureReturned: AnyCancellable?
 
-    /// The Pro proxy: Pro with its licence key, read at each ask. Tests pass their own.
+    /// The Pro proxy for dictation: any paid plan with its licence key (TASK-26), read at each ask. Tests pass their own.
     private let proxyAvailable: @MainActor () -> Bool
+    /// The Pro proxy for meeting audio: $15 or legacy Pro with its licence key. Tests pass their own.
+    private let meetingProxyAvailable: @MainActor () -> Bool
+    /// The licence key whose dictation pause counts (`CloudDictationPause`). Tests pass their own.
+    private let account: @MainActor () -> String?
     /// ITER-085 — reads where a Target dictation goes: `PlaceReader` in the app, a test's own in tests.
     private let readPlace: @MainActor (NSRunningApplication?) async -> PlaceAddress
     /// The place read as the current recording started; Target only.
@@ -149,18 +153,56 @@ final class TranscriptionCoordinator: ObservableObject {
     /// depends on which engine runs reads this or `activeEngine`, never the stored choice.
     var usesCloud: Bool {
         settings.transcriptionEngine == "cloud"
-            && CloudWhisperEngine.hasCredential(settings: settings, proxyAvailable: proxyAvailable())
+            && CloudWhisperEngine.hasCredential(settings: settings,
+                                                proxyAvailable: proxyAvailable() && CloudDictationPause.pausedUntil(account: account()) == nil)
     }
 
-    /// Cloud is chosen but can't be used, so the on-device engine transcribes in its place until Pro or the
+    /// TASK-26 — what a meeting's audio is transcribed with: cloud when it is chosen and can take meetings — the plan's
+    /// proxy on $15 or legacy Pro, or the user's own key. The $5 plan's proxy takes no meeting audio, so its meetings run
+    /// on this Mac, as on Free; dictation's pause is not the meetings' business (Codex app review 1, P1 3).
+    var meetingUsesCloud: Bool {
+        settings.transcriptionEngine == "cloud"
+            && CloudWhisperEngine.hasCredential(settings: settings, proxyAvailable: meetingProxyAvailable())
+    }
+
+    /// What an engine is asked for: a dictation (the hotkey, a voice question, the practice) or a meeting's audio.
+    enum Purpose { case dictation, meeting }
+
+    /// TASK-26 — what the owner of a used-up period reads, once: dictation goes on, on this Mac, until the reset.
+    nonisolated static func cloudDictationPausedLine(until resetAt: Date) -> String {
+        let day = resetAt.formatted(.dateTime.month(.abbreviated).day())
+        return "This month's cloud dictation is used up — dictating on this Mac until \(day)."
+    }
+
+    /// The same, when a key of the user's own takes dictation meanwhile.
+    nonisolated static func cloudDictationOwnKeyLine(until resetAt: Date) -> String {
+        let day = resetAt.formatted(.dateTime.month(.abbreviated).day())
+        return "This month's cloud dictation is used up — dictating with your own key until \(day)."
+    }
+
+    /// Cloud is chosen but can't be used, so the on-device engine transcribes in its place until a plan or the
     /// user's own key comes — what Settings says under its engine picker.
     var onDeviceStandsInForCloud: Bool {
         settings.transcriptionEngine == "cloud" && !usesCloud
     }
 
-    /// The engine in use (`usesCloud`). Meetings, the live meeting advisor and the practice take it too.
+    /// TASK-26 — on-device stands in because the plan's cloud dictation is used up: the period's end, when cloud comes
+    /// back by itself. Nil when anything else keeps cloud out (no plan, no key) or cloud is in use.
+    var cloudPausedUntil: Date? {
+        guard onDeviceStandsInForCloud, proxyAvailable() else { return nil }
+        return CloudDictationPause.pausedUntil(account: account())
+    }
+
+    /// The engine in use for dictation (`usesCloud`). The practice takes it too; a meeting takes `engine(for: .meeting)`.
     var activeEngine: (any TranscriptionEngine)? {
-        usesCloud ? cloudEngine : whisperEngine
+        engine(for: .dictation)
+    }
+
+    func engine(for purpose: Purpose) -> (any TranscriptionEngine)? {
+        switch purpose {
+        case .dictation: usesCloud ? cloudEngine : whisperEngine
+        case .meeting: meetingUsesCloud ? cloudEngine : whisperEngine
+        }
     }
 
     /// A4 — how long a recording waits for the engine in use while it is being got ready. Pro ending or coming back
@@ -175,11 +217,11 @@ final class TranscriptionCoordinator: ObservableObject {
     /// closed with Esc) while it is not ready: an engine ready at the look after a cancel still comes back, so a caller
     /// whose work can be called off asks after the wait whether it was. Read again at each look, so Pro ending or
     /// coming back during the wait takes the engine that works then.
-    func engineWhenReady(within limit: Duration) async -> (any TranscriptionEngine)? {
+    func engineWhenReady(within limit: Duration, for purpose: Purpose = .dictation) async -> (any TranscriptionEngine)? {
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: limit)
         while true {
-            if let engine = activeEngine, engine.isModelLoaded { return engine }
+            if let engine = engine(for: purpose), engine.isModelLoaded { return engine }
             guard !Task.isCancelled, isGettingEngineReady, clock.now < deadline else { return nil }
             try? await Task.sleep(for: Self.engineWaitStep)
         }
@@ -195,7 +237,7 @@ final class TranscriptionCoordinator: ObservableObject {
             guard let self else { return nil }
             let clock = ContinuousClock()
             let start = clock.now
-            let engine = await self.engineWhenReady(within: left)
+            let engine = await self.engineWhenReady(within: left, for: .meeting)
             left = max(.zero, left - (clock.now - start))
             return engine
         }
@@ -207,6 +249,17 @@ final class TranscriptionCoordinator: ObservableObject {
     private var isGettingEngineReady: Bool {
         guard whisperEngine != nil else { return onDeviceStandsInForCloud }
         return engineStatusLine() != Self.noModelLoaded
+    }
+
+    /// A meeting no engine took: with cloud dictation in use and meetings out of the cloud's reach (the $5 plan, no key
+    /// of the user's own), that meetings in the cloud are the $15 plan's and where the recording is; otherwise which
+    /// engine was not ready, and where the audio is.
+    nonisolated static func meetingNotTranscribed(cloudDictationOnly: Bool, meetingUsesCloud: Bool, savedAt url: URL?) -> String {
+        let folder = url?.deletingLastPathComponent().path
+        if cloudDictationOnly, let folder { return "\(CloudWhisperEngine.meetingNeedsFull) It is in \(folder)." }
+        let mode = meetingUsesCloud ? "Cloud" : "On-device"
+        return folder.map { "\(mode) transcription not ready — the meeting audio is saved in \($0)" }
+            ?? "\(mode) transcription not ready — open Settings and select a model"
     }
 
     /// A recording no engine could take (A4): where its audio was kept, then the engine's own line.
@@ -235,14 +288,18 @@ final class TranscriptionCoordinator: ObservableObject {
             }
         },
         proxyAvailable: @escaping @MainActor () -> Bool = {
-            LicenseService.shared.isPro && LicenseService.shared.licenseKey != nil
+            LicenseService.shared.hasCloudDictation && LicenseService.shared.licenseKey != nil
         },
+        meetingProxyAvailable: @escaping @MainActor () -> Bool = { LicenseService.shared.aiKey != nil },
+        account: @escaping @MainActor () -> String? = { LicenseService.shared.licenseKey },
         readPlace: @escaping @MainActor (NSRunningApplication?) async -> PlaceAddress = { await PlaceReader.read($0) },
         clock: @escaping () -> Date = Date.init
     ) {
         self.clock = clock
         self.readPlace = readPlace
         self.proxyAvailable = proxyAvailable
+        self.meetingProxyAvailable = meetingProxyAvailable
+        self.account = account
         self.recorder = recorder
         self.whisperEngine = whisperEngine
         self.textInserter = textInserter
@@ -746,7 +803,21 @@ final class TranscriptionCoordinator: ObservableObject {
             // CorrectionDictionary.apply below; feeding them to the decoder made
             // Whisper echo them back verbatim on silence (2026-08-06).
             let promptWords = TranscriptionLanguageResolver.enginePromptWords(language: lang)
-            let result = try await currentEngine.transcribe(audioSamples: speech, language: lang, promptWords: promptWords)
+            let result: TranscriptionResult
+            do {
+                result = try await currentEngine.transcribe(audioSamples: speech, language: lang, promptWords: promptWords)
+            } catch TranscriptionError.cloudLimit(let resetAt) {
+                // TASK-26 — the account's cloud dictation is used up (the cloud engine recorded the pause): this
+                // recording goes once more to the engine in use now — the on-device one once ready (the engine switch
+                // makes it), or the cloud engine with a key of the user's own, which no longer asks the plan.
+                // The notice says where it goes (Codex app review 2, P2): cloud still in use now is the user's own key.
+                report(usesCloud ? Self.cloudDictationOwnKeyLine(until: resetAt) : Self.cloudDictationPausedLine(until: resetAt))
+                NSLog("[Coordinator] cloud dictation used up until %@ — this recording goes to the engine in use now", resetAt as NSDate)
+                guard let next = await engineWhenReady(within: engineWaitLimit) else {
+                    throw TranscriptionError.cloudLimit(resetAt: resetAt)
+                }
+                result = try await next.transcribe(audioSamples: speech, language: lang, promptWords: promptWords)
+            }
             // Closed with Esc while it was transcribed: nothing of it is kept —
             // not the clipboard, not the history, not an answer (ITER-079).
             if isClosed(question) {
@@ -1026,7 +1097,13 @@ final class TranscriptionCoordinator: ObservableObject {
             fmt.dateFormat = "yyyy-MM-dd-HH-mm-ss"
             return fmt.string(from: Date())
         }()
-        let url = dir.appendingPathComponent(fileName ?? "recording-\(stamp).wav")
+        // One second may keep several — a meeting's chunks refused one after another: a name taken is not written over.
+        var url = dir.appendingPathComponent(fileName ?? "recording-\(stamp).wav")
+        var number = 2
+        while fileName == nil, FileManager.default.fileExists(atPath: url.path) {
+            url = dir.appendingPathComponent("recording-\(stamp)-\(number).wav")
+            number += 1
+        }
 
         guard let format = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,

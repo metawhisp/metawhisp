@@ -141,6 +141,8 @@ struct FakeLiveHintsEnvironment {
     let clock = LiveValueBox(Date())
     /// The engine the fake answers with.
     var engine: FakeLiveEngine = FakeLiveEngine()
+    /// TASK-26 — the recording's id the live passes name; none unless a test gives one.
+    var meetingID: UUID?
     /// How often the advice service hears the meeting.
     var adviceInterval: Duration = .seconds(30)
     /// The dictation pause windows.
@@ -160,6 +162,7 @@ struct FakeLiveHintsEnvironment {
         // The engine, the interval and the windows are read here, on the
         // main actor: the closures below run off it.
         let engine = self.engine
+        let meetingID = self.meetingID
         let interval = self.adviceInterval
         let windows = self.pauseWindows
         let defaults = self.defaults
@@ -172,6 +175,7 @@ struct FakeLiveHintsEnvironment {
             system: system,
             pauseWindows: { windows() },
             generation: { 1 },
+            meetingID: { meetingID },
             engine: { engine },
             language: { nil },
             promptWords: { _ in [] },

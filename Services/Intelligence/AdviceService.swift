@@ -58,7 +58,7 @@ final class AdviceService: ObservableObject {
 
         static let app = Routes(
             isPro: { LicenseService.shared.isPro },
-            licenseKey: { LicenseService.shared.licenseKey },
+            licenseKey: { LicenseService.shared.aiKey },
             embed: nil,
             gate: { context, licenseKey in
                 await GateClient.call(context: context, purpose: .advice, serviceId: AdviceService.llmServiceId,
@@ -103,9 +103,13 @@ final class AdviceService: ObservableObject {
 
     /// True if we can call an LLM: either user has their own API key, or they're Pro (server proxy).
     private var hasLLMAccess: Bool {
-        !settings.activeAPIKey.isEmpty
-            || routes.isPro()
-            || LocalLLMService.shared.isReady
+        textRoute() != .none
+    }
+
+    /// TASK-30 — the one route every feature uses, with this service's own Pro seam (`routes`).
+    private func textRoute() -> TextRoute {
+        TextRoute.decide(isPro: routes.isPro(), licenseKey: routes.licenseKey(), prefersPro: settings.textUsesPro,
+                         ownKey: settings.ownKeySetup, localReady: LocalLLMService.shared.isReady)
     }
 
     /// Start periodic advice generation.
@@ -170,13 +174,13 @@ final class AdviceService: ObservableObject {
             let mode = settings.adviceCoachMode ? "coach" : "standard"
             NSLog("[Advice] ▶️ generate — screenContexts=%d, prompt=%d chars, extra=%d chars, mode=%@", contexts.count, input.forModel.count, extraContext?.count ?? 0, mode)
             let response: String
-            // ITER-039 — local LLM takes priority when loaded.
-            if LocalLLMService.shared.isReady {
+            switch textRoute() {
+            case .local:
                 NSLog("[Advice] Generating via local Phi (mode=%@)", mode)
                 response = try await LocalLLMService.shared.completeBlocking(
                     system: prompt, user: input.forModel, maxTokens: 256
                 )
-            } else if routes.isPro(), let licenseKey = routes.licenseKey() {
+            case .pro(let licenseKey):
                 // ITER-041 Phase C — cheap relevance gate before the
                 // medium-tier advice generate. Skip when score < 0.65.
                 // It reads the input without the previous advice — see
@@ -191,20 +195,12 @@ final class AdviceService: ObservableObject {
                 guard stillOn(before: "the Pro model") else { return nil }
                 NSLog("[Advice] Generating via Pro proxy (mode=%@)", mode)
                 response = try await askProModel(system: prompt, user: input.forModel, licenseKey: licenseKey)
-            } else {
-                let apiKey = settings.activeAPIKey
-                guard !apiKey.isEmpty else {
-                    NSLog("[Advice] No API key — skipping")
-                    return nil
-                }
-                let provider = LLMProvider(rawValue: settings.llmProvider) ?? .openai
-                NSLog("[Advice] Generating via direct %@ API (mode=%@)", provider.displayName, mode)
-                response = try await llm.complete(
-                    system: prompt,
-                    user: input.forModel,
-                    apiKey: apiKey,
-                    provider: provider
-                )
+            case .ownKey(let setup):
+                NSLog("[Advice] Generating via %@ (mode=%@)", setup.description, mode)
+                response = try await llm.complete(system: prompt, user: input.forModel, setup: setup)
+            case .none:
+                NSLog("[Advice] No model to send to — skipping")
+                return nil
             }
 
             // …and once the model has answered: off now, nothing is saved or shown.

@@ -12,6 +12,9 @@ import XCTest
 final class LicenseActivationTests: XCTestCase {
     private struct Saved {
         let isPro: Bool
+        /// TASK-26 — the plan's two other facts; Codex app review 1, P2 10: left behind, they made the next test's
+        /// license a paying one.
+        let hasCloudDictation, isTrial: Bool
         let email, licenseKey, plan, billingInterval, lastError, keychainProblem: String?
         let renewalDate, lastVerifiedAt: Date?
         let cancelAtPeriodEnd: Bool
@@ -26,7 +29,8 @@ final class LicenseActivationTests: XCTestCase {
 
     override func setUp() {
         let license = LicenseService.shared
-        saved = Saved(isPro: license.isPro, email: license.email, licenseKey: license.licenseKey, plan: license.plan,
+        saved = Saved(isPro: license.isPro, hasCloudDictation: license.hasCloudDictation, isTrial: license.isTrial,
+                      email: license.email, licenseKey: license.licenseKey, plan: license.plan,
                       billingInterval: license.billingInterval, lastError: license.lastError,
                       keychainProblem: license.keychainProblem, renewalDate: license.renewalDate,
                       lastVerifiedAt: license.lastVerifiedAt, cancelAtPeriodEnd: license.cancelAtPeriodEnd,
@@ -42,6 +46,8 @@ final class LicenseActivationTests: XCTestCase {
         let license = LicenseService.shared
         license.sendActivation = LicenseService.networkActivation
         license.isPro = saved.isPro
+        license.hasCloudDictation = saved.hasCloudDictation
+        license.isTrial = saved.isTrial
         license.email = saved.email
         license.licenseKey = saved.licenseKey
         license.plan = saved.plan
@@ -63,7 +69,7 @@ final class LicenseActivationTests: XCTestCase {
     }
 
     /// A keychain that has nothing and keeps nothing: every write is refused, as a locked login keychain refuses.
-    private struct RefusingKeychain: KeychainBackend {
+    struct RefusingKeychain: KeychainBackend {
         func copy(service: String, account: String) -> (OSStatus, Data?) { (errSecItemNotFound, nil) }
         func add(service: String, account: String, data: Data) -> OSStatus { errSecInteractionNotAllowed }
         func update(service: String, account: String, data: Data) -> OSStatus { errSecInteractionNotAllowed }

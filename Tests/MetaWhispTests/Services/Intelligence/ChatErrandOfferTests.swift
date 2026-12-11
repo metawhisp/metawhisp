@@ -297,6 +297,47 @@ final class ChatErrandOfferTests: XCTestCase {
         XCTAssertEqual(try capabilities(of: native), Self.approvedCapabilities)
     }
 
+    /// 2026-12-03, live on the owner's own key (AIMLAPI, deepseek/deepseek-v4.1-flash): to "close Calculator" the
+    /// model wrote a one-line sentence and then the errand's call as text, as the envelope paragraph tells it to, and
+    /// nothing started: a tool that starts at once is a call only when its envelope is the whole answer. On the user's
+    /// own provider, which reads calls from text, the rules say so right after that paragraph; nothing else differs,
+    /// and without a run they are those released.
+    func testOnTheUsersOwnProviderTheRulesSayAnErrandCallIsTheWholeReply() {
+        let approved = ChatService.systemPrompt(canRunErrands: true)
+        XCTAssertEqual(ChatService.textSystemPrompt(canRunErrands: true),
+                       approved.replacingOccurrences(of: Self.textEnvelopeParagraph,
+                                                     with: Self.textEnvelopeParagraph + Self.wholeReplyRule + "\n\n"))
+        XCTAssertEqual(ChatService.textSystemPrompt(canRunErrands: false), ChatService.systemPrompt(canRunErrands: false))
+        XCTAssertEqual(ChatToolExecutor.startsAtOnceTools, ["doHere", "runErrand"], "the rule names every such tool")
+    }
+
+    /// What the rule asks for is what starts an errand, and the live answer it replaces is not.
+    func testAnErrandCallWrittenAsTheRuleSaysIsACallAndTheLiveAnswerWasNot() {
+        let call = #"<tool_call>{"tool": "runErrand", "args": {"goal": "Quit the Calculator app on macOS", "place": "here"}}</tool_call>"#
+        XCTAssertEqual(ChatToolExecutor.parseToolCall(from: call)?.tool, "runErrand")
+        XCTAssertEqual(ChatToolExecutor.parseToolCall(from: call)?.args["place"], "here")
+        XCTAssertNil(ChatToolExecutor.parseToolCall(from: "Closing Calculator.\n\n" + call))
+    }
+
+    /// The text loop's own rules, used when a caller names none, are the text transport's.
+    func testTheTextLoopsRulesAreTheTextTransportsUnlessACallerNamesOthers() async throws {
+        let h = AgentServiceHarness()
+        defer { h.cleanUp() }
+        let service = h.makeService()
+        let (chat, executor) = try chatOnService(h, service)
+        var systems: [String] = []
+        _ = try await chat.runTextAgenticLoop(userPrompt: "hello", origin: .chat(messageID: UUID()), maxRounds: 1) { request in
+            systems.append(request.system)
+            return "Hi."
+        }
+        XCTAssertEqual(systems, [ChatService.textSystemPrompt(canRunErrands: true)])
+        withExtendedLifetime(executor) {}
+    }
+
+    private static let wholeReplyRule = "doHere and runErrand start at once, without a confirm. To call one of them, "
+        + "your WHOLE reply is that block and nothing else: no sentence before or after it, not even one saying it has "
+        + "started; the user sees the errand start. A block with text around it is taken as an example, and nothing starts."
+
     func testWithoutARunTheProProxysRulesAreThoseReleased() {
         let native = ChatService.nativeSystemPrompt(canRunErrands: false)
         XCTAssertEqual(sha256(Data(Self.withoutProjectRules(native).utf8)), Self.releasedRules,

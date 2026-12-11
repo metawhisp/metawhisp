@@ -107,4 +107,19 @@ final class WindowInventoryTests: XCTestCase {
         XCTAssertFalse(WindowInventory.mayList(bundleID: nil))
         XCTAssertTrue(WindowInventory.mayList(bundleID: "com.apple.Notes"))
     }
+
+    /// TASK-3.11 — in a terminal, a script runner or the process list a typed line or a press runs a command or
+    /// ends a process, so the computer never opens, lists or works in one: a refused act cannot be reached there.
+    /// Ordinary apps stay open to it.
+    func testTerminalsScriptRunnersAndTheProcessListDoNotEnterTheInventory() {
+        for bundleID in ["com.apple.Terminal", "com.apple.ActivityMonitor", "com.apple.ScriptEditor2", "com.apple.Automator",
+                         "com.googlecode.iterm2", "dev.warp.Warp-Stable", "net.kovidgoyal.kitty", "org.alacritty",
+                         "com.github.wez.wezterm", "com.mitchellh.ghostty", "co.zeit.hyper", "COM.APPLE.TERMINAL"] {
+            XCTAssertFalse(WindowInventory.mayList(bundleID: bundleID), bundleID)
+        }
+        for bundleID in ["com.apple.calculator", "com.apple.Notes", "com.apple.TextEdit", "com.apple.finder",
+                         "com.google.Chrome", "company.thebrowser.Browser"] {
+            XCTAssertTrue(WindowInventory.mayList(bundleID: bundleID), bundleID)
+        }
+    }
 }

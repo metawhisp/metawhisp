@@ -17,6 +17,12 @@ enum BrainPlace: Equatable, Sendable {
         }
     }
 
+    /// Whether the brain's memory of a step is the errand's answer so far (owner decision of 2026-10-19): on the web
+    /// its instruction has it keep there what it found, with the pages, so an errand stopped midway answers with
+    /// that. In a window it is the brain's own working note — window numbers, element indexes, what to try next —
+    /// and no answer: such an errand says only what the brain wrote for the user, or the app's own words.
+    var keepsFindingsInMemory: Bool { self == .web }
+
     /// The actions the brain may ask for here, by the names the tool offers them. A window has no address, no tab
     /// and no page script: it is read, written in and pressed.
     var actions: Set<String> {

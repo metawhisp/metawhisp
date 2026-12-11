@@ -111,9 +111,9 @@ final class ProAdviceClient {
         }
     }
 
-    /// The live client: the URL session and the key of the signed-in session.
+    /// The live client: the URL session and the license key on a plan with AI; none on $5 or Free.
     static let live = ProAdviceClient(
-        licenseKey: { LicenseService.shared.licenseKey },
+        licenseKey: { LicenseService.shared.aiKey },
         transport: { request in
             let (data, response) = try await URLSession.shared.data(for: request)
             guard let http = response as? HTTPURLResponse else {

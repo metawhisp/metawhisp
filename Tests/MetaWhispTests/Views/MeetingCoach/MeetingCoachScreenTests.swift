@@ -63,7 +63,8 @@ final class MeetingCoachScreenTests: XCTestCase {
         let app = try source("App/AppDelegate.swift")
         XCTAssertTrue(app.contains("captureScreen: { [weak self] in await self?.screenContext.captureNow(isCancelled: { Task.isCancelled })?.ocrText }"))
         let advisor = try source("Services/Intelligence/LiveMeetingAdvisor.swift")
-        XCTAssertTrue(advisor.contains("screenEnabled: { settings.screenContextEnabled }"))
+        // TASK-26: the switch as it is in force (the $5 plan has no screen reading).
+        XCTAssertTrue(advisor.contains("screenEnabled: { settings.screenContextOn }"))
         XCTAssertTrue(advisor.contains("captureScreen: captureScreen"))
         let session = try source("Services/Intelligence/LiveHints/LiveHintsSession.swift")
         XCTAssertTrue(session.contains("screenEnabled: environment.screenEnabled"))

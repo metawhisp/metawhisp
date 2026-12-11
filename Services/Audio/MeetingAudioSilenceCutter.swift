@@ -58,7 +58,7 @@ enum MeetingAudioSilenceCutter {
     }
 
     /// Frame size for the RMS scan: 100ms at 16kHz.
-    private static let frameSamples = 1600
+    static let frameSamples = 1600
     /// Raw-RMS floor: matches the empty-room ambient ceiling used by the
     /// post-start sniff (AppDelegate) — below this a frame is «silent».
     private static let silenceRMS: Float = 0.004
@@ -79,49 +79,14 @@ enum MeetingAudioSilenceCutter {
             return CutResult(samples: samples, map: identity)
         }
 
-        // 1. Per-frame silence flags.
-        let frameCount = total / frameSamples
-        var silent = [Bool](repeating: false, count: frameCount)
-        for f in 0 ..< frameCount {
-            let start = f * frameSamples
-            var sumSq: Float = 0
-            for i in start ..< start + frameSamples {
-                sumSq += samples[i] * samples[i]
-            }
-            silent[f] = sqrtf(sumSq / Float(frameSamples)) < silenceRMS
-        }
-
-        // 2. Silent runs longer than minGap → cut ranges (with pads kept).
-        let minGapFrames = Int(minGapSec * sampleRate) / frameSamples
+        // 1–2. Silent runs longer than minGap → cut ranges (with pads kept).
         let padSamples = Int(padSec * sampleRate)
         var cuts: [(start: Int, end: Int)] = []   // sample ranges to REMOVE
-        var runStart: Int? = nil
-        for f in 0 ... frameCount {
-            let isSilent = f < frameCount ? silent[f] : false
-            if isSilent {
-                if runStart == nil { runStart = f }
-            } else if let rs = runStart {
-                let runFrames = f - rs
-                if runFrames > minGapFrames {
-                    // Keep pad on each side of the gap; tail frames beyond
-                    // frameCount*frameSamples are never part of a run.
-                    let cutStart = rs * frameSamples + padSamples
-                    let cutEnd = f * frameSamples - padSamples
-                    if cutEnd > cutStart {
-                        cuts.append((cutStart, cutEnd))
-                    }
-                }
-                runStart = nil
-            }
-        }
-        // Trailing silent run reaching the end of the buffer.
-        if let rs = runStart {
-            let runFrames = frameCount - rs
-            if runFrames > minGapFrames {
-                let cutStart = rs * frameSamples + padSamples
-                if total > cutStart {
-                    cuts.append((cutStart, total))
-                }
+        for run in longSilentRuns(samples: samples, sampleRate: sampleRate) {
+            let cutStart = run.lowerBound + padSamples
+            let cutEnd = run.upperBound - padSamples
+            if cutEnd > cutStart {
+                cuts.append((cutStart, cutEnd))
             }
         }
 
@@ -155,5 +120,35 @@ enum MeetingAudioSilenceCutter {
             ))
         }
         return CutResult(samples: out, map: TimeMap(spans: spans, originalDuration: originalDuration))
+    }
+
+    /// The silent runs longer than `minGapSec`, as sample ranges on whole frames: what `cut` removes (less its pads)
+    /// and where a meeting without phrase times is cut into turns (TASK-54) — one definition of a long silence.
+    /// A partial last frame is never part of a run.
+    static func longSilentRuns(samples: [Float], sampleRate: Double = 16000) -> [Range<Int>] {
+        let frameCount = samples.count / frameSamples
+        var silent = [Bool](repeating: false, count: frameCount)
+        for f in 0 ..< frameCount {
+            let start = f * frameSamples
+            var sumSq: Float = 0
+            for i in start ..< start + frameSamples {
+                sumSq += samples[i] * samples[i]
+            }
+            silent[f] = sqrtf(sumSq / Float(frameSamples)) < silenceRMS
+        }
+
+        let minGapFrames = Int(minGapSec * sampleRate) / frameSamples
+        var runs: [Range<Int>] = []
+        var runStart: Int? = nil
+        for f in 0 ... frameCount {
+            let isSilent = f < frameCount ? silent[f] : false
+            if isSilent {
+                if runStart == nil { runStart = f }
+            } else if let rs = runStart {
+                if f - rs > minGapFrames { runs.append(rs * frameSamples ..< f * frameSamples) }
+                runStart = nil
+            }
+        }
+        return runs
     }
 }

@@ -212,45 +212,27 @@ struct MainWindowView: View {
     ///   - "local+cloud" — local LLM for processing + cloud Whisper for transcription
     ///   - "on-device+local" — fully local stack (Whisper + local LLM)
     private var processingModeLabel: String {
-        let primaryCloud = coordinator.usesCloud
-        // ITER-039 Phase 5b — pip says "local" ONLY when the model weights
-        // are actually loaded into RAM. `localLLMActiveModelID` non-empty
-        // means the user picked one; `isReady` means it's truly serving
-        // tokens. Without the `isReady` gate, the pip would lie during the
-        // ~5-10s warm-up between Make active and first inference.
-        let hasLocalLLM = settings.localLLMEnabled
-            && !settings.localLLMActiveModelID.isEmpty
-            && LocalLLMService.shared.isReady
-        let cloudFeatures = ProcessingMode(rawValue: settings.processingMode)?
-            .asksModel(isPro: license.isPro && license.licenseKey != nil) == true
-            || settings.proactiveEnabled
-            || settings.ttsCloudEnabled
-            || settings.liveMeetingAdviceEnabled
-        // When local LLM is active, structured/processing fires on-device — only
-        // truly remote features (proactive insights, cloud TTS, live meeting
-        // advice) count as «cloud features».
-        let actualCloudFeatures = hasLocalLLM
-            ? (settings.proactiveEnabled || settings.ttsCloudEnabled || settings.liveMeetingAdviceEnabled)
-            : cloudFeatures
-        let hasCloud = primaryCloud || actualCloudFeatures
-        let hasLocalDictation = !primaryCloud
+        Self.processingModeLabel(
+            cloudDictation: coordinator.usesCloud,
+            textRoute: TextRoute.current().kind,
+            asksModel: ProcessingMode(rawValue: settings.processingMode)?
+                .asksModel(isPro: license.isPro && license.licenseKey != nil) == true,
+            otherCloud: settings.proactiveEnabled || settings.ttsCloudEnabled || settings.liveMeetingAdviceEnabled)
+    }
 
-        // Six possible states, ordered by likelihood for status pip display:
-        if hasLocalDictation && hasLocalLLM && !hasCloud {
-            return "on-device+local"  // fully on-device stack
-        }
-        if hasLocalDictation && hasLocalLLM && hasCloud {
-            return "on-device+local+cloud"  // hybrid: local Whisper + local LLM + cloud insight/TTS
-        }
-        if hasLocalLLM && hasCloud {
-            return "local+cloud"  // cloud Whisper + local LLM
-        }
+    /// TASK-30 — text is "local" only when the one route says so (`TextRoute`): a loaded local model is not used while
+    /// a cloud route is set up, and the label must not say "on-device" for text that leaves the Mac.
+    nonisolated static func processingModeLabel(cloudDictation: Bool, textRoute: TextRoute.Kind, asksModel: Bool,
+                                                otherCloud: Bool) -> String {
+        let hasLocalLLM = textRoute == .local
+        let sendsText = asksModel && (textRoute == .pro || textRoute == .ownKey)
+        let hasCloud = cloudDictation || otherCloud || sendsText
         if hasLocalLLM {
-            return "local"
+            if cloudDictation { return "local+cloud" }
+            return hasCloud ? "on-device+local+cloud" : "on-device+local"
         }
-        if hasCloud && hasLocalDictation { return "on-device+cloud" }
-        if hasCloud { return "cloud" }
-        return "on-device"
+        if cloudDictation { return "cloud" }
+        return hasCloud ? "on-device+cloud" : "on-device"
     }
 
     /// The dot is the user's accent whatever the mode (owner, 2026-11-25: no green but in Mint, no blue); the label
@@ -258,12 +240,12 @@ struct MainWindowView: View {
     private var processingModeColor: Color { MW.ok }
 
     private var tierLabel: String {
-        license.isPro ? "pro" : "free"
+        PlanFacts.pip(license.licensePlan, trial: license.isTrial)
     }
 
     private var tierColor: Color {
-        // Pro = the accent (active subscription); free = dim grey.
-        license.isPro ? MW.ok : MW.textDim
+        // A paid plan = the accent (active subscription); free = dim grey.
+        license.hasCloudDictation ? MW.ok : MW.textDim
     }
 
     @ViewBuilder

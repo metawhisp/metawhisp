@@ -1,3 +1,4 @@
+import ApplicationServices
 import SwiftData
 import XCTest
 @testable import MetaWhisp
@@ -123,6 +124,32 @@ final class ChatHereToolTests: XCTestCase {
         withExtendedLifetime(executor) {}
     }
 
+    /// TASK-38 — the form fill thinks on MetaWhisp's server alone. On the user's own key it is not started — nothing
+    /// is read, asked or typed — and the model is told the way that works there: the errand in the window.
+    func testOnTheUsersOwnKeyTheFormFillIsNotStartedAndSaysTheOtherWay() async throws {
+        let executor = ChatToolExecutor()
+        executor.canRunErrands = { true }
+        var ran = 0
+        executor.runHere = { _, _, _ in
+            ran += 1
+            return HereResult(filled: ["First Name"])
+        }
+        executor.onOwnKey = { true }
+        let refused = await executor.doHere(goal: "fill this page", pid: 1, facts: { _ in .none })
+        XCTAssertFalse(refused.ok)
+        XCTAssertEqual(refused.summary, "not started: on the user's own key the form fill is not available; "
+                       + "use runErrand with place here to fill the fields")
+        XCTAssertEqual(ran, 0)
+        executor.onOwnKey = { false }
+        let filled = await executor.doHere(goal: "fill this page", pid: 1, facts: { _ in .none })
+        XCTAssertTrue(filled.ok)
+        XCTAssertEqual(ran, 1)
+        // The app's executor reads the agent's route.
+        let source = try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../Services/Intelligence/ChatToolExecutor.swift").standardized, encoding: .utf8)
+        XCTAssertTrue(source.contains("var onOwnKey: () -> Bool = { if case .ownKey = AgentRoute.current() { true } else { false } }"))
+    }
+
     /// Asked twice in one send, it runs once: the second call reads the first one's result.
     func testItRunsOnceASend() async throws {
         let store = try container()
@@ -145,6 +172,200 @@ final class ChatHereToolTests: XCTestCase {
         _ = await chat.send("fill this page")
         XCTAssertEqual(runs, 1)
         XCTAssertEqual(results, Array(repeating: #"{"filled": ["First Name"], "unknown": [], "pick": [], "failed": []}"#, count: 2))
+        withExtendedLifetime(executor) {}
+    }
+
+    func testAnEmptyNativeWindowCanCorrectTheMisroutedFormCall() async throws {
+        let pid: pid_t = 42_424
+        let window = AXUIElementCreateApplication(pid)
+        let content = [HereNode(role: "AXTextArea", title: "Draft")]
+        let native = HereNode(role: "AXWindow", title: "Draft", children: content, element: window)
+        let protectedWebForm = HereNode(role: "AXWindow", children: [
+            HereNode(role: "AXWebArea", children: [
+                HereNode(role: "AXTextField", subrole: "AXSecureTextField", title: "Password"),
+            ]),
+        ], element: window)
+        let otherWindow = HereNode(role: "AXWindow", title: "Other draft", children: content,
+                                   element: AXUIElementCreateApplication(pid + 1))
+        let protectedNativeWindow = HereNode(role: "AXWindow", children: [
+            HereNode(role: "AXTextField", subrole: "AXSecureTextField", title: "Password"),
+        ], element: window)
+        let cases: [(String, HereNode?, Bool)] = [
+            ("read native window", native, true),
+            ("unavailable window", nil, false),
+            ("unreadable window", HereNode(role: ""), false),
+            ("window shell without content", HereNode(role: "AXWindow", element: window), false),
+            ("incomplete window tree", HereNode(role: "AXWindow", children: content, element: window,
+                                               readComplete: false), false),
+            ("changed window in the same app", otherWindow, false),
+            ("protected web form", protectedWebForm, false),
+            ("protected native window", protectedNativeWindow, false),
+        ]
+        let words = "Open the notes app and write a draft"
+        let target = WindowTarget(pid: pid, launched: nil, bundleID: "com.example.editor", app: "Editor",
+                                  window: UserWindowRef(element: window), document: "Draft")
+
+        for (label, observed, allowsCorrection) in cases {
+            let store = try container()
+            let executor = ChatToolExecutor()
+            executor.configure(modelContainer: store)
+            executor.canRunErrands = { true }
+            executor.hereApp = { pid }
+            executor.hasComputerAccessibility = { true }
+            executor.captureHereTarget = { $0 == pid ? target : nil }
+            let model = RecordedModel { _, _ in .text(#"{"text":"unexpected"}"#) }
+            let world = FakeHereWorld()
+            executor.runHere = { goal, app, _ in
+                await DoHere(app: { app }, look: { _ in observed.map(HereEyes.look(at:)) },
+                             facts: { _ in .none }, model: model.model, hands: world).run(goal: goal)
+            }
+            var nativeStarts: [String] = []
+            var webStarts = 0
+            executor.startHere = { goal, _, place, original in
+                XCTAssertEqual(place, .computer(target), label)
+                XCTAssertEqual(original, words, label)
+                nativeStarts.append(goal)
+                return .started(id: UUID())
+            }
+            executor.startErrand = { _, _, _, _ in
+                webStarts += 1
+                return .started(id: UUID())
+            }
+            let chat = chat(store, executor)
+            var replies = [Self.hereCall]
+            if allowsCorrection {
+                replies.append(.init(text: "", toolCall: .init(id: "web", tool: "runErrand",
+                    args: ["goal": "Try the browser", "place": "web"]), finishReason: "tool_calls"))
+            }
+            replies.append(.init(text: "", toolCall: .init(id: "local", tool: "runErrand",
+                args: ["goal": "Try the editor", "place": "here"]), finishReason: "tool_calls"))
+            replies.append(.init(text: "", toolCall: .init(id: "again", tool: "runErrand",
+                args: ["goal": "Try the editor again", "place": "here"]), finishReason: "tool_calls"))
+            replies.append(.init(text: "No change.", toolCall: nil, finishReason: "stop"))
+            var formReply: String?
+            chat.chatWithTools = { _, messages, _, _ in
+                if formReply == nil, messages.last?["role"] as? String == "tool" {
+                    formReply = messages.last?["content"] as? String
+                }
+                return replies.removeFirst()
+            }
+
+            let outcome = await chat.send(words)
+            let expected: ChatService.SendOutcome = allowsCorrection
+                ? .errandStarted : .answered("No change.", pendingTool: false)
+            XCTAssertEqual(outcome, expected, label)
+            XCTAssertEqual(nativeStarts, allowsCorrection ? [words] : [], label)
+            XCTAssertEqual(webStarts, 0, label)
+            XCTAssertEqual(formReply?.contains("Nothing was typed.") ?? false, allowsCorrection, label)
+            XCTAssertEqual(formReply?.contains("Mac app action, use runErrand with place here") ?? false,
+                           allowsCorrection, label)
+            XCTAssertTrue(world.acts.isEmpty, label)
+            XCTAssertTrue(model.requests.isEmpty, label)
+            withExtendedLifetime(executor) {}
+        }
+    }
+
+    /// TASK-49 — on the user's own key the form fill names the errand in the window as the way that works, so the
+    /// send lets that errand start once, in the user's window, with their words; the browser stays closed to it.
+    func testOnTheUsersOwnKeyTheFormFillsWayStartsTheErrandInTheWindow() async throws {
+        let store = try container()
+        let executor = ChatToolExecutor()
+        executor.configure(modelContainer: store)
+        executor.canRunErrands = { true }
+        executor.onOwnKey = { true }
+        let pid: pid_t = 42_425
+        let window = UserWindowRef(element: AXUIElementCreateApplication(pid))
+        let target = WindowTarget(pid: pid, launched: nil, bundleID: "com.example.browser", app: "Browser",
+                                  window: window, document: "https://example.com/signup")
+        executor.hereApp = { pid }
+        executor.hasComputerAccessibility = { true }
+        executor.captureHereTarget = { _ in target }
+        executor.runHere = { _, _, _ in
+            XCTFail("The form fill is not started on the user's own key")
+            return HereResult()
+        }
+        let words = "Fill this sign-up form"
+        let question = UUID()
+        var starts: [String] = []
+        executor.startHere = { goal, _, place, original in
+            XCTAssertEqual(place, .computer(target))
+            XCTAssertEqual(original, words)
+            starts.append(goal)
+            return .started(id: UUID())
+        }
+        executor.startErrand = { _, _, _, _ in
+            XCTFail("The form's way is the user's window, not the browser agent")
+            return .refused(.unavailable)
+        }
+        let chat = chat(store, executor)
+        var results: [String] = []
+        chat.chatWithTools = { [unowned chat] _, _, _, _ in
+            var replies = ["<doHere>{}</doHere>",
+                           #"<runErrand>{"goal":"Fill it in the browser"}</runErrand>"#,
+                           #"<runErrand>{"goal":"Fill the sign-up form","place":"here"}</runErrand>"#,
+                           "Started."]
+            let response = try await chat.runTextAgenticLoop(userPrompt: words, origin: .voice(questionID: question),
+                                                              maxRounds: replies.count) { request in
+                results.append(request.user)
+                return replies.removeFirst()
+            }
+            return .init(text: response.text, toolCall: nil, finishReason: "stop")
+        }
+
+        let outcome = await chat.send(words, source: .voice(question: question))
+        XCTAssertEqual(outcome, .errandStarted)
+        XCTAssertEqual(starts, [words])
+        XCTAssertFalse(results.contains { $0.contains("This message already requested a form fill.") })
+        XCTAssertTrue(results.contains { $0.contains("A retry of this request must use the original window.") })
+        withExtendedLifetime(executor) {}
+    }
+
+    func testTextTransportKeepsTheUsersWindowWhenCorrectingAnEmptyForm() async throws {
+        let store = try container()
+        let executor = ChatToolExecutor()
+        executor.configure(modelContainer: store)
+        executor.canRunErrands = { true }
+        let pid: pid_t = 42_424
+        let window = UserWindowRef(element: AXUIElementCreateApplication(pid))
+        let target = WindowTarget(pid: pid, launched: nil, bundleID: "com.example.editor", app: "Editor",
+                                  window: window, document: "Draft")
+        executor.hereApp = { pid }
+        executor.hasComputerAccessibility = { true }
+        executor.captureHereTarget = { _ in target }
+        executor.runHere = { _, _, _ in HereResult(windowWithoutWebForm: window) }
+        let words = "Open the notes app and write a draft"
+        let question = UUID()
+        var starts: [String] = []
+        executor.startHere = { goal, origin, place, original in
+            XCTAssertEqual(origin, .voice(questionID: question))
+            XCTAssertEqual(place, .computer(target))
+            XCTAssertEqual(original, words)
+            starts.append(goal)
+            return .started(id: UUID())
+        }
+        executor.startErrand = { _, _, _, _ in
+            XCTFail("An omitted place cannot start the browser during correction")
+            return .refused(.unavailable)
+        }
+        let chat = chat(store, executor)
+        var prompts: [String] = []
+        chat.chatWithTools = { [unowned chat] _, _, _, _ in
+            var replies = ["<doHere>{}</doHere>",
+                           #"<runErrand>{"goal":"Try browser"}</runErrand>"#,
+                           #"<runErrand>{"goal":"Try editor","place":"here"}</runErrand>"#,
+                           "Started."]
+            let response = try await chat.runTextAgenticLoop(userPrompt: words, origin: .voice(questionID: question),
+                                                              maxRounds: replies.count) { request in
+                prompts.append(request.user)
+                return replies.removeFirst()
+            }
+            return .init(text: response.text, toolCall: nil, finishReason: "stop")
+        }
+
+        let outcome = await chat.send(words, source: .voice(question: question))
+        XCTAssertEqual(outcome, .errandStarted)
+        XCTAssertEqual(starts, [words])
+        XCTAssertEqual(prompts.dropFirst().first?.contains("runErrand with place here"), true)
         withExtendedLifetime(executor) {}
     }
 

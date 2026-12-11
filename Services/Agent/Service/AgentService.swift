@@ -63,6 +63,15 @@ struct AgentSettings {
                                    isAllowed: { AppSettings.shared.browserAgentAllowed },
                                    allow: { AppSettings.shared.browserAgentAllowed = true },
                                    way: { AgentBrowser(setting: AppSettings.shared.agentBrowser) })
+
+    /// These settings behind `gate` (TASK-34, the plan): the agent is on only while the gate is open and the user's
+    /// own switch is on. The user's switch is read, never written, so an open gate brings back what they set.
+    func gated(by gate: @escaping @MainActor () -> Bool) -> AgentSettings {
+        var gated = self
+        let usersSwitch = isOn
+        gated.isOn = { gate() && usersSwitch() }
+        return gated
+    }
 }
 
 /// One of an errand's events, and the errand it belongs to.
@@ -70,6 +79,9 @@ struct ErrandUpdate: Equatable {
     let id: UUID
     let origin: ErrandOrigin
     let event: ErrandEvent
+    /// The app whose window the errand works in (`ErrandPlace.app`): its card names it. Nil for an errand in the
+    /// browser.
+    var app: String? = nil
 }
 
 /// Owns every errand from its start to its end (ITER-076 B1): one runs and at
@@ -88,15 +100,19 @@ final class AgentService: ObservableObject {
     /// The app's service, with the app's own run for each errand (ITER-076
     /// stage 1, № 14): a Pro user can run one — in MetaWhisp's own Chrome
     /// window, or in the user's own Chrome, as Settings → Agent says at each
-    /// errand's start (stage 8b) — only with the Ultra switch on (U1,
-    /// `UltraFeatures`): off, the agent is off, whatever the user set. Since
+    /// errand's start (stage 8b) — only where the agent has a route
+    /// (`AgentRoute`; owner, 2026-12-02): MetaWhisp's server on a plan with
+    /// everything ($15 and its trial, and legacy Pro), or the provider the
+    /// user connected with their own key, on any plan (TASK-38). Without a
+    /// route the agent is off, whatever the user set. Since
     /// 2026-10-20 the run is the brain's (owner decision of 2026-10-19: one
-    /// model decides every step), through the Pro server on the product's arm;
-    /// the older step pipeline stays the bench's.
+    /// model decides every step): through the Pro server on the product's arm,
+    /// or the user's own provider; the older step pipeline stays the bench's.
     static let shared = AgentService(link: ChromeLink.app(.ownWindow), keepAwake: KeepAwake(), store: ErrandRecordStore(),
-                                     makeRunner: AgentRun.thinking(brain: { ServerBrain(arm: ServerBrain.productArm) }),
+                                     isPro: { AgentRoute.current() != nil },
+                                     makeRunner: AgentRun.thinking(route: { AgentRoute.current() }),
                                      reporter: ErrandReporter(),
-                                     settings: .app.gated(by: { UltraFeatures.isOn() }),
+                                     settings: .app.gated(by: { AgentRoute.current() != nil }),
                                      usersLink: ChromeLink.app(.usersChrome))
 
     /// The running errand's latest event — once it has ended, its last one —
@@ -292,12 +308,14 @@ final class AgentService: ObservableObject {
         }
     }
 
+    /// Whether the agent is on: the user's switch, and for the app's service the plan (TASK-34).
+    var isOn: Bool { settings.isOn() }
+
     /// Whether MetaChat offers its model an errand, and says it can browse:
     /// only with a run for it in this build (ITER-076 I-04), with the agent
-    /// on in Settings → Agent (stage 8b, 8.1), and not while the owner's
-    /// switch on the server is off (stage 9d, № 27) — read each time. With or
-    /// without Pro (8.5): without it the start answers, in the approved
-    /// words, that the browser agent needs Pro.
+    /// on in Settings → Agent (stage 8b, 8.1) and, for the app's service, open
+    /// on the plan (TASK-34, in place of 8.5), and not while the owner's
+    /// switch on the server is off (stage 9d, № 27) — read each time.
     var canRunErrands: Bool { makeRunner != nil && settings.isOn() && !switchedOff }
 
     /// Whether an errand can start (ITER-076 stage 8b): MetaChat's offer, and
@@ -414,7 +432,7 @@ final class AgentService: ObservableObject {
     }
 
     /// The user turned the agent off in Settings → Agent (ITER-076 stage 8b,
-    /// 8.4) — or the service found it off, the Ultra switch with it, as a wait
+    /// 8.4) — or the service found it off, the plan's end with it, as a wait
     /// ended (`stillOn`): every errand stops — the running one stopped, the
     /// waiting ones as all stopped — nothing starts while it is off, and once
     /// no run is out MetaWhisp's own Chrome window closes and the connection to
@@ -722,11 +740,11 @@ final class AgentService: ObservableObject {
         }
     }
 
-    /// Whether errands may go on: the agent on in Settings → Agent with the
-    /// Ultra switch on (`settings.isOn()`, U1) — read again wherever an
+    /// Whether errands may go on: the agent on in Settings → Agent and
+    /// open on the plan (`settings.isOn()`, TASK-34) — read again wherever an
     /// errand admitted while it was on goes on after a wait: its task's start,
     /// the user's Allow, its browser, its turn in the queue. Nothing tells the
-    /// service when the Ultra switch goes off — it is read at each ask, and
+    /// service when the plan ends — it is read at each ask, and
     /// only Settings → Agent's switch calls `turnedOff` — so off found here is
     /// that call: every errand stops before a run is made for it, and the
     /// browsers no errand uses are let go (Codex P2, 1.4.0 merge review).
@@ -964,7 +982,8 @@ final class AgentService: ObservableObject {
         guard let origin = origins.removeValue(forKey: errand.id) else { return nil }
         positions[errand.id] = nil
         save(errand, origin: origin, outcome: outcome, record: record, generation: generation)
-        outbox.append((ErrandUpdate(id: errand.id, origin: origin, event: .finished(outcome)), latest))
+        outbox.append((ErrandUpdate(id: errand.id, origin: origin, event: .finished(outcome), app: errand.place.app),
+                       latest))
         return origin
     }
 
@@ -1036,7 +1055,9 @@ final class AgentService: ObservableObject {
 
     private func publish(_ id: UUID, _ event: ErrandEvent, latest: Bool) {
         guard let origin = origins[id] else { return }
-        outbox.append((ErrandUpdate(id: id, origin: origin, event: event), latest))
+        // Only the running errand works in an app's window: one asked for there waits for none (`start`).
+        let app = running.flatMap { $0.errand.id == id ? $0.errand.place.app : nil }
+        outbox.append((ErrandUpdate(id: id, origin: origin, event: event, app: app), latest))
         deliver()
     }
 

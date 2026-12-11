@@ -88,7 +88,9 @@ final class TaskPrioritizationService: ObservableObject {
         let goals = fetchGoals(in: ctx)
         let completed = fetchDescriptions(in: ctx, completed: true, limit: 10)
         let dismissed = fetchDismissedDescriptions(in: ctx, limit: 10)
-        NSLog("[TaskPrioritization] Re-rank start: %d staged, %d goals, %d completed refs, %d dismissed refs, route=%@", staged.count, goals.count, completed.count, dismissed.count, LocalLLMService.shared.isReady ? "local" : (LicenseService.shared.isPro ? "pro" : "byok"))
+        // TASK-30 — one route, chosen once (`TextRoute`).
+        let route = TextRoute.current()
+        NSLog("[TaskPrioritization] Re-rank start: %d staged, %d goals, %d completed refs, %d dismissed refs, route=%@", staged.count, goals.count, completed.count, dismissed.count, route.name)
         let prompt = Self.buildPrompt(
             goals: goals,
             staged: staged.map { (id: $0.id, description: $0.taskDescription, dueAt: $0.dueAt, createdAt: $0.createdAt) },
@@ -98,18 +100,17 @@ final class TaskPrioritizationService: ObservableObject {
 
         do {
             let response: String
-            if LocalLLMService.shared.isReady {
+            switch route {
+            case .local:
                 response = try await LocalLLMService.shared.completeBlocking(
                     system: Self.systemPrompt, user: prompt,
                     maxUserChars: 6000, maxTokens: 1024)
-            } else if LicenseService.shared.isPro, let key = LicenseService.shared.licenseKey {
+            case .pro(let key):
                 response = try await callProProxy(system: Self.systemPrompt, user: prompt, licenseKey: key)
-            } else {
-                let apiKey = AppSettings.shared.activeAPIKey
-                guard !apiKey.isEmpty else { return }
-                let provider = LLMProvider(rawValue: AppSettings.shared.llmProvider) ?? .openai
-                response = try await OpenAIService().complete(
-                    system: Self.systemPrompt, user: prompt, apiKey: apiKey, provider: provider)
+            case .ownKey(let setup):
+                response = try await OpenAIService().complete(system: Self.systemPrompt, user: prompt, setup: setup)
+            case .none:
+                return
             }
 
             guard let positions = Self.parseRerank(response) else {
@@ -281,9 +282,7 @@ final class TaskPrioritizationService: ObservableObject {
     }
 
     private var hasLLMAccess: Bool {
-        !AppSettings.shared.activeAPIKey.isEmpty
-            || LicenseService.shared.isPro
-            || LocalLLMService.shared.isReady
+        TextRoute.current() != .none
     }
 
     // MARK: - Pro proxy (same shape as RealtimeScreenReactor / ScreenExtractor)

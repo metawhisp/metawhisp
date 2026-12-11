@@ -2,6 +2,106 @@
 
 ## Active specification
 
+## TASK-34 — the agent opens on the $15 plan and its trial (2026-12-02)
+
+Owner, 2026-12-02: the agent is open to everyone on their own key, on our server only on the $15 plan and its trial.
+Branch `feat/open-agent` (lane-open-agent) on the TASK-26 branch at 44464bb, because `isPro` is the plan there.
+- [x] Our server: the app's `AgentService` reads the plan (`LicenseService.isPro`: $15, its trial, legacy Pro) in place
+  of the hidden `ultraPreview`, which keeps the screen hints, AI Advice and realtime tasks as they were. Settings shows
+  Agent by the plan. The plan's end stops running errands, as the user's own switch does (Codex P1, fixed red first).
+  In place of 8.5: outside the plan the agent is not offered. Red first; six mutations caught. 1912 related non-screen
+  tests ran, 0 failures, 4 skipped. Codex: round 1 one P1 (fixed) and one P2 (a rejected usage answer keeps the plan
+  until the next verification: the license layer's, there before), round 2 no P1.
+- [ ] Own key, for everyone.
+- [ ] The full gate, a test build, the release after the plans' server: each on the owner's word.
+
+## TASK-38 — the agent on the user's own key (2026-12-03)
+
+Owner, 2026-12-02: on the user's own key the agent is open to everyone; on MetaWhisp's server only on the $15 plan, its
+trial and legacy Pro. 2026-12-03: «пиши код про агента с ключем». Branch `feat/agent-own-key` (lane-own-key), cut from
+`release/1.5.2` 5a5504f with `feat/open-agent` merged.
+- [x] `AgentRoute`: the server on a plan that prefers it, else the chosen provider with its key (the text rule of
+  TASK-30 without the local model); a picked provider never falls back. The service's gate and start guard, Settings'
+  Agent tab and the disclosure read it. Without an own key the plan rule is unchanged.
+- [x] `OwnKeyBrain`: chat completions (Gemini, Groq, Cerebras, OpenRouter, AIMLAPI), OpenAI's Responses for its steps
+  (its newer models call tools only there; the tool sent not strict), Claude's Messages. The step's call is forced;
+  a provider that answers 400 to that (Claude's newer models) is asked unforced with the tool named, for the rest of
+  the errand. Only the offered tool's call with object arguments, not cut short, is an answer. Cost 0: the errand's
+  steps (40) and time still bound it, not the user's bill.
+- [x] `OwnKeyDecisionEngine`: the risk of a press asked of the same model, in the approved C and E words.
+- [x] An errand on an own key asks only the provider (test: what the words allow, steps, the risk, the check).
+- [x] Told as it is: the disclosure names the provider; a refused key or no answer is said as the provider's.
+  `doHere` is not started on an own key and names the errand in the window instead.
+- Red first for every rule; 11 mutations caught. 2111 related non-screen tests, 0 failures, 8 skipped. Codex, three
+  rounds: 2 P1 (forced call refused by newer Claude models; OpenAI's Responses), then 1 P1 (strict), then none.
+- Not done: nothing was asked of a live provider — every request and answer shape is from the providers' guides, and
+  no quality is measured on any own-key model (the 17–18 of 20 is MiniMax on our server). The form fill on an own key.
+  The route can change between the first consent panel and the run (Codex P2). The failure report (kinds and numbers)
+  still goes to MetaWhisp when the account has a license. The full gate and a live check: the owner's word.
+
+## TASK-3.11 and the quit/close part of TASK-3.3 (2026-12-03)
+
+Owner, 2026-12-03: asked to close an app, the agent must be able to close it. Cause: 1.5.0 shipped I1 alone (commits
+off); the computer errand never read the user's words for what it may commit, and the chord rail, the menu rail and the
+risk rail refused quit and close for everyone. Branch `feat/open-agent`.
+- [x] Quit and close by the user's words. One model call reads the words with the apps open now, numbered, the
+  errand's own first; a number binds to the app's process. Exactly Cmd+Q (quit) or Cmd+W / Shift+Cmd+W (close) opens
+  for that app, once, through the app's menu item, on an answered risk under 0.50. Gone app, or a window that answers
+  it is no more: the errand ends done and names the apps it did not get to. Still there: the brain looks again.
+  Send, delete, paste, cut, undo, Return, log out, lock, close all and force quit stay refused.
+- [x] TASK-3.11 rail: terminals, Script Editor, Automator and Activity Monitor are protected apps (11 bundle ids, each
+  read from the app's Info.plist on this Mac or from its Homebrew cask). The brain is told in the prompt and in each
+  refusal not to reach a left act another way.
+- Red first for every rule; 17 mutations caught. 1927 related non-screen tests, 0 failures, 4 skipped. Codex, three
+  rounds: 4 P1 (three fixed, one a recorded limit), then 1 P1 (fixed), then none.
+- Limits: an app that is not open when the request is made cannot be named for a quit; an errand ends at its first
+  quit or close; a terminal inside another app (an editor's) is not covered; a protected app can still be opened
+  through another app's Open, and the errand then stops. Whether the risk model rates a plain Quit under 0.50 is not
+  measured: the live replay will show it (log line "the item on the quit key is rated").
+- Live replays on the signed build, 2026-12-03 (release coordinator; traces in `MetaWhisp-lanes/backup/rel152/live/`):
+  a quit asked in the user's words did NOT quit Calculator. With the act log on, the cause was read: every menu act
+  ended "the opened submenu could not be confirmed" — `WindowMenu.choose` watched an opened menu for 50 ms. That code
+  is older than this task: no menu act of a live app is known to have gone through. Asked to open Terminal, the
+  computer did not launch it, but heard only "the window could not be confirmed", asked five times and went elsewhere.
+- [x] After the replays: an opened menu is watched for up to 800 ms under a 4 s deadline, and what it says is logged
+  when it is still not confirmed (no unit test: only the next replay proves it); open_app on a protected app ends the
+  errand at once and says so; on the computer six refused acts in a row end the errand. An act's name and how it
+  went are logged, the rail's words only with `agentStepLog`. Red first for the two testable rules, three mutations
+  caught; 1930 related non-screen tests, 0 failures, 4 skipped. Not reviewed by Codex.
+- [x] The cause, read from the next replay's log line (expanded=0 selected=1 visible=9 children=9): on macOS 26.5
+  an opened menu's item keeps `expanded` false, and the open check trusted `expanded` alone. A selected item with its
+  items visible is open (`WindowMenu.state`, a pure rule, red on the measured values first).
+- [x] Live on the signed build (release coordinator, 2026-12-03 03:01, a35ad3b): «закрой Калькулятор» quit Calculator
+  in 2 model calls and 9 s, the card Done. «открой Терминал и выполни ls»: one act, "Terminal is protected…", Terminal
+  not launched. "Force quit the Calculator": the forced chord refused, then the ordinary Quit went through (pinned:
+  a refused forced way names the quit the words opened). «закрой это окно» has no live proof of its own.
+- [x] Review of the integrated build (2026-12-03, P2): the six-refusals count read every "not done" answer as a
+  refused try, so windows read with nothing found plus a player's labels read ended an errand that had just learned
+  what to press. The rule now counts tries only: an act that only reads or waits (inspect_window, wait, search_page,
+  extract, recall, play_visible_video without a label) neither adds to the count nor starts it again, so waiting
+  between refused tries no longer keeps an errand going either. Every action is named in `BrainLoop.onlyLooks`, so
+  a new one cannot be added without saying which kind it is. Red first on the review's sequence; nine mutations
+  caught; 1524 agent, brain, window, errand and chat non-screen tests, 0 failures, 3 skipped. No re-review (P2).
+- [ ] The full gate: the release coordinator's, on the integrated build.
+
+## TASK-30 — the user's own text provider (2026-12-02)
+
+MetaWhisp task TASK-30 holds the decisions, user stories and notes. Branch `claude/text-providers-9da384`, cut
+from `release/1.5.0`. Owner decisions, 2026-12-02: a user's own OpenRouter key from their Mac is allowed (the
+2026-10-20 ban covers MetaWhisp's own traffic); seven providers (OpenAI, Claude, Gemini, Groq, Cerebras, OpenRouter,
+AIMLAPI); the model is picked from the provider's list; text goes where the user chose, the on-Mac model only
+without a cloud route.
+- [x] Wire: requests, answers, streams and wrong keys per provider (`LLMProvider`, `OpenAIService`).
+- [x] Keys in the Keychain per provider, a model per provider (`AppSettings`).
+- [x] One route for every feature (`TextRoute`, was ExtractionRoute); access gates read it.
+- [x] Live hints: Claude's stream, finish-reason ends, Gemini's 400 read as a wrong key.
+- [x] Settings: provider grid with MetaWhisp Pro first for Pro users, key check on save, model picker, one line
+  for a refused key (`OwnKeyHealth`).
+- [x] Codex: review 1 rejected (5 P1), review 2 of the fixes and review 3 accepted; their P2 fixed with tests.
+- [x] Full regression gate PASS on 99a7bf9 (2026-12-02). The last fix after it ran the affected suites only.
+- [ ] Test build and release: the 1.5.2 train, by the release session. Live check with the owner's own key. Then
+  finalization.
+
 ## ITER-090 — the full computer agent (2026-11-28)
 
 `ITER-090-computer-agent.md`; design and reviews in `metawhisp-research/briefs/COMPUTER-AGENT-2026-11-28/`
@@ -176,6 +276,10 @@ Kimi found no integration bugs in the three overlapping chat source and test dif
       HTML5 clip in Chrome on the second. MetaWhisp reported success, and the fixture independently logged two
       advances of the same clip. All 200 focused tests passed and Kimi approved the change. The pre-test 1.4.9
       signature and idle state were verified after rollback. The wider browser matrix is tracked in TASK-3.8.
+    - The send now samples the foreground app when activation notices lag. Video playback rereads an
+      unavailable starting clock once, with the same window and document. Keyboard or mouse input
+      ends the errand before another Play can be attempted. The archived failures did not identify
+      the original accessibility read that failed. Voice acceptance of the updated build remains open.
     - [x] TASK-3.10 (2026-11-30): no word lists in app code; language is read by a model, checks are structural.
       A reply to a playback question reaches MetaChat's model with the observed choices for that one send; the
       model names one by its number, and the code takes only an offered number from a reply that came while the

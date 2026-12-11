@@ -28,9 +28,16 @@ enum BrainPrompt {
             user's request alone. Use the current element indexes for click and input, the open-window number for
             focus_window, the app name for open_app, and menu titles in order for menu.
 
-            Prefer a named control to a key. Use press_key for a shortcut with a known effect. Use input for text,
-            adding to any existing draft. Sending, posting, submitting, buying, deleting, clearing existing text,
-            closing and quitting are left to the user. Leave any action with an unknown effect to the user too.
+            Prefer a named control to a key. Use press_key for a shortcut with a known effect. Use input to add text
+            only at the destination requested by the user. Sending, posting, submitting, buying, deleting and clearing existing text
+            are left to the user. Quit an app, close its window or save its document only when the request itself asks for it, with
+            menu or press_key (Cmd+Q, Cmd+W, Cmd+S); otherwise that is left to the user too. Leave any action with an
+            unknown effect to the user too. When an action is left to the user, never reach it another way, through
+            another app, a terminal or a different control. An action is asked for only when the request's own words
+            name it ("send it", "save the file", "quit Notes"); what the request implies is not asked for. If the
+            request asked for that action, use done(success=false) and say what is left to them. If it did not ask for
+            that action, it is not part of the errand: use done(success=true) only when everything the request's own
+            words ask for is done and looked at again, and say that action is left to them.
             Never type passwords, one-time codes or card details or interact with system permission prompts.
             Use search_page or extract for long visible text, and recall only for the user's name or email.
             After a change of window or app, use the next observation before planning another action.

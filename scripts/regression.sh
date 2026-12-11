@@ -96,6 +96,21 @@ CRITICAL_SUITES=(
     ScreenContextPolicyTests
     ContextVisitCoordinatorTests
     ScreenAgentRunQueueTests
+    # screen hints: what a run costs and when one may start
+    HintRunLedgerTests
+    HintRunSchedulerTests
+    VisitPresenceTrackerTests
+    HintRunBudgetGuardTests
+    # screen hints: one call per run, on what this Mac holds, bounded in size
+    HintLocalLookupTests
+    HintSingleCallTests
+    HintRunCostTests
+    HintPathGuardTests
+    HintPromptTests
+    HintEvidenceTests
+    HintShownScreenTests
+    InsightContextPackTests
+    ScreenContextVisitStartTests
     FocusedWindowSelectionTests
     ScreenAgentTimingPolicyTests
     ScreenContentFingerprintTests
@@ -333,6 +348,9 @@ DESIGN_SKIPS=(
     MeetingCoachRenderTests.testRenderMeetingCardStates
     # the window screens in both looks, drawn to PNG, opt-in through METAWHISP_RENDER_DIR (ITER-087)
     LookRenderTests.testRenderTheWindowScreens
+    # the Settings → Cloud LLM block (a provider without a key, a key the provider refused), drawn to PNG, opt-in
+    # through METAWHISP_RENDER_DIR (TASK-30)
+    TextProviderSectionRenderTests.testRenderTheTextProviderBlock
     # the Tasks window (board, list, a task) on made-up tasks, drawn to PNG, opt-in through METAWHISP_RENDER_DIR
     # (FEAT-0006)
     TasksRenderTests.testRenderTheTasksWindow
@@ -596,6 +614,9 @@ fi
 echo "▸ 3/5  Full suite"
 swift test > "$LOG" 2>&1
 TEST_EXIT=$?
+# The whole run is kept: a test that fails once under the full suite and never alone can only be understood from its
+# own lines in this run (2026-12-03: AgentRunTests failed in one gate and passed 15 times alone).
+mkdir -p .build && cp "$LOG" .build/regression-suite.log
 for suite in "${CRITICAL_SUITES[@]}"; do
     grep -rq "class ${suite}\b" Tests/ || fail "$suite — SUITE NO LONGER EXISTS"
 done

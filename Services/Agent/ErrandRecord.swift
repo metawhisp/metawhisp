@@ -334,8 +334,9 @@ struct ErrandRecord: Codable, Equatable {
     var spentUSD: Double?
     var ending: Ending?
     /// The brain's own answer (owner decision of 2026-10-19: one model decides every step): what it said when it
-    /// called done, or, until then, what it kept so far. When set, it is the errand's answer; nil in any other
-    /// errand, and in a record made before.
+    /// called done, or, until then, what it kept so far on the web — in a window its memory is its own working note
+    /// and never kept here (`BrainPlace.keepsFindingsInMemory`). When set, it is the errand's answer; nil in any
+    /// other errand, and in a record made before.
     var told: String?
     /// The pages that answer names, of those the errand saw: its sources.
     var toldSources: [String]?

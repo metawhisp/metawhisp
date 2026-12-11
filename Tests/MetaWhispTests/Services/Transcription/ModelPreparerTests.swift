@@ -70,6 +70,103 @@ final class ModelPreparerTests: XCTestCase {
         ModelPreparer(modelManager: manager, coordinator: coordinator, settings: .shared, freeBytes: { freeBytes })
     }
 
+    // MARK: - TASK-26: before the plan's cloud minutes run out
+
+    private func usage(left: Double, of limit: Double = 72_000, shared: Bool = false) -> LicenseService.UsageInfo {
+        var info = LicenseService.UsageInfo(used: 0, limit: 0, balance: 0, periodStart: nil)
+        let count = LicenseService.UsageInfo.Count(used: limit - left, limit: limit)
+        if shared { info.shared = count } else { info.dictation = count }
+        return info
+    }
+
+    /// Dictation in the cloud on the plan, a tenth of its minutes left and no model on this Mac: the best model downloads
+    /// now, so dictation goes on without a wait when they run out. Nothing else of the user's changes.
+    func testTheModelIsFetchedBeforeTheMinutesRunOut() throws {
+        AppSettings.shared.transcriptionEngine = "cloud"
+        for shared in [false, true] {
+            let manager = try manager()
+            let models = preparer(manager, coordinator(pro: true))
+            models.prepareAheadOfLimit(usage(left: 7_300, shared: shared))
+            XCTAssertNil(manager.currentDownloadModel, "more than a tenth left")
+            models.prepareAheadOfLimit(usage(left: 7_200, shared: shared))
+            XCTAssertEqual(manager.currentDownloadModel, ModelBootstrap.bestModelId, "shared: \(shared)")
+        }
+        XCTAssertEqual(AppSettings.shared.selectedModel, ModelBootstrap.bestModelId)
+        XCTAssertFalse(AppSettings.shared.pendingBestModelUpgrade)
+        XCTAssertEqual(AppSettings.shared.transcriptionEngine, "cloud")
+    }
+
+    /// Room for the small model only: that one; none on a full disk.
+    func testWhatIsFetchedIsWhatFits() throws {
+        AppSettings.shared.transcriptionEngine = "cloud"
+        for (free, model) in [(ModelBootstrap.minFreeBytesForBest, ModelBootstrap.bestModelId), (ModelBootstrap.minFreeBytesForBest - 1, ModelBootstrap.quickModelId),
+                              (ModelBootstrap.minFreeBytesForQuick, ModelBootstrap.quickModelId), (ModelBootstrap.minFreeBytesForQuick - 1, nil)] as [(Int64, String?)] {
+            let manager = try manager()
+            preparer(manager, coordinator(pro: true), freeBytes: free).prepareAheadOfLimit(usage(left: 0))
+            XCTAssertEqual(manager.currentDownloadModel, model, "\(free)")
+        }
+    }
+
+    func testNothingIsFetchedWhereItIsNotNeeded() throws {
+        AppSettings.shared.transcriptionEngine = "cloud"
+        func fetched(onDisk: [String] = [], pro: Bool = true, _ usage: LicenseService.UsageInfo) throws -> String? {
+            let manager = try manager(onDisk: onDisk)
+            preparer(manager, coordinator(pro: pro)).prepareAheadOfLimit(usage)
+            return manager.currentDownloadModel
+        }
+        XCTAssertNil(try fetched(pro: false, usage(left: 0)), "the plan's cloud is not in use")
+        XCTAssertNil(try fetched(LicenseService.UsageInfo(used: 0, limit: 0, balance: 0, periodStart: nil)), "no counts")
+        XCTAssertNil(try fetched(usage(left: 0, of: 0)), "no allowance")
+        AppSettings.shared.groqKey = "gsk_test"
+        XCTAssertNil(try fetched(usage(left: 0)), "the user's own key goes on in the cloud")
+        AppSettings.shared.groqKey = ""
+        AppSettings.shared.transcriptionEngine = "ondevice"
+        XCTAssertNil(try fetched(usage(left: 0)), "dictation is on this Mac already")
+        // Last: the folder is the test's one, and keeps it.
+        AppSettings.shared.transcriptionEngine = "cloud"
+        XCTAssertNotNil(try fetched(usage(left: 0)), "the cases above had no other reason")
+        XCTAssertNil(try fetched(onDisk: ["tiny"], usage(left: 0)), "a model is on this Mac")
+    }
+
+    func testADownloadUnderWayIsLeftAlone() throws {
+        AppSettings.shared.transcriptionEngine = "cloud"
+        let manager = try manager()
+        manager.startDownload("small")
+        preparer(manager, coordinator(pro: true)).prepareAheadOfLimit(usage(left: 0))
+        XCTAssertEqual(manager.currentDownloadModel, "small")
+    }
+
+    /// Codex app review, P1 6 — the model fetched ahead lands after the minutes ran out, and it is not the pick: what is
+    /// on disk is picked, so dictation has a model. Cloud in use, or the pick on disk, changes nothing.
+    func testAModelThatLandsAfterTheMinutesRanOutIsPicked() throws {
+        AppSettings.shared.transcriptionEngine = "cloud"
+        let manager = try manager(onDisk: [ModelBootstrap.quickModelId])
+        AppSettings.shared.selectedModel = ModelBootstrap.bestModelId
+        XCTAssertFalse(preparer(manager, coordinator(pro: true)).downloadFinished())
+        XCTAssertEqual(AppSettings.shared.selectedModel, ModelBootstrap.bestModelId, "cloud is in use")
+        // The pick is the observer's to load: the download's own load stands back (Codex app re-check, P2).
+        XCTAssertTrue(preparer(manager, coordinator(pro: false)).downloadFinished())
+        XCTAssertEqual(AppSettings.shared.selectedModel, ModelBootstrap.quickModelId, "standing in for the cloud")
+        AppSettings.shared.transcriptionEngine = "ondevice"
+        AppSettings.shared.selectedModel = ModelBootstrap.bestModelId
+        XCTAssertFalse(preparer(manager, coordinator(pro: false)).downloadFinished())
+        XCTAssertEqual(AppSettings.shared.selectedModel, ModelBootstrap.bestModelId, "the on-device pick is the user's")
+    }
+
+    /// The counts are asked for at launch and with every re-check of the license, not only when Settings opens.
+    func testTheCountsAreAskedForWithoutSettings() throws {
+        let app = try OnboardingWindowTests.codeLines(of: "App/AppDelegate.swift")
+        XCTAssertTrue(app.contains { $0.contains("LicenseService.shared.$usage") })
+        XCTAssertTrue(app.contains { $0.contains("prepareAheadOfLimit(") })
+        XCTAssertTrue(app.contains { $0.contains("LicenseService.shared.fetchUsage()") })
+        XCTAssertTrue(app.contains { $0.contains("if self.modelPreparer.downloadFinished() { return }") })
+        let cloud = try OnboardingWindowTests.codeLines(of: "Services/Transcription/CloudWhisperEngine.swift")
+        XCTAssertTrue(cloud.contains { $0.contains("LicenseService.shared.refreshUsageIfStale()") })
+        let license = try OnboardingWindowTests.codeLines(of: "Services/License/LicenseService.swift")
+        let tick = try XCTUnwrap(license.firstIndex { $0.contains("12h re-verify tick") })
+        XCTAssertTrue(license[tick...(tick + 8)].contains { $0.contains("await s.fetchUsage()") })
+    }
+
     // MARK: - Readiness
 
     /// The engine transcribes with whatever it holds; the pick may still be

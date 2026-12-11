@@ -132,6 +132,27 @@ final class BrainLoopTests: XCTestCase {
     // MARK: - Tests
 
     /// Look, think, act, look again: a link followed, then done, ends the errand with the brain's answer.
+    /// TASK-3.11 — one line an act in the log: how it went, and never a done act's own words, which may be the
+    /// page's. What the rail said of an act it did not do is added only with the tester's switch.
+    func testAnActsLogLineNeverHoldsThePagesWords() throws {
+        XCTAssertEqual(BrainLoop.actLine("Clicked [3] button \"Pay 12 to Sam\"", ended: false, traced: true), "done")
+        XCTAssertEqual(BrainLoop.actLine("Clicked [3] button \"Pay 12 to Sam\"", ended: false, traced: false), "done")
+        XCTAssertEqual(BrainLoop.actLine("Not done: that shortcut has no confirmed menu item.", ended: false, traced: false),
+                       "not done")
+        XCTAssertEqual(BrainLoop.actLine("Not done: that shortcut has no confirmed menu item.", ended: false, traced: true),
+                       "not done — Not done: that shortcut has no confirmed menu item.")
+        XCTAssertEqual(BrainLoop.actLine("I quit Mail.", ended: true, traced: false), "ended")
+        XCTAssertEqual(BrainLoop.actLine("I quit Mail.", ended: true, traced: true), "ended — I quit Mail.")
+        XCTAssertEqual(BrainLoop.actLine("Not done: " + String(repeating: "x", count: 500), ended: false, traced: true).count,
+                       "not done — ".count + 240)
+        let suite = "mw-trace-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertFalse(BrainLoop.tracesActs(in: defaults), "off unless a tester sets it")
+        defaults.set(true, forKey: "agentStepLog")
+        XCTAssertTrue(BrainLoop.tracesActs(in: defaults))
+    }
+
     func testAGoalIsDoneStepByStep() async throws {
         let brain = ScriptedBrain([.actions(#"[{"click": {"index": 1}}]"#),
                                    .actions(#"[{"done": {"text": "The price is $5. https://shop.test/item", "success": true}}]"#)])
@@ -521,6 +542,71 @@ extension BrainLoopTests {
         XCTAssertTrue(brain.state(3).contains("Remaining actions skipped"))
     }
 
+    /// Live J08 rerun (2026-12-09): the loop's own refusals — not a player's act, an action already failed — were
+    /// neither logged nor counted, so 33 refused acts ran 41 model calls to the host's ceiling. They are tries like
+    /// the hands' refusals: each is logged, and refusals in a row end the errand at the same ceiling.
+    func testTheLoopsOwnRefusalsAreLoggedAndCountTowardTheCeiling() async throws {
+        let click = #"[{"click":{"index":1}}]"#
+        let brain = ScriptedBrain(Array(repeating: .actions(click), count: 8)
+                                  + [.actions(#"[{"done":{"text":"x","success":false}}]"#)])
+        let editor = page("app:com.example.preview", [element(1, "button", "Zoom In")])
+        let hands = FakeHands([editor])
+        var lines: [String] = []
+        let outcome = try await BrainLoop(goal: "Set the zoom to 125%", brain: brain, hands: hands, recall: { _ in [] },
+                                          settings: .init(requirePlaybackProof: true), log: { lines.append($0) },
+                                          place: .computer(app: "Preview")).run()
+        XCTAssertTrue(hands.screenActions.isEmpty && hands.acts.isEmpty, "a refused act never reaches the hands")
+        XCTAssertEqual(outcome.ending, .notDone)
+        XCTAssertEqual(brain.asked.count, 6, "the sixth refusal in a row ends the errand")
+        XCTAssertTrue(outcome.answer.contains("my last 6 tries did not go through"), outcome.answer)
+        XCTAssertEqual(lines.filter { $0 == "[Brain] act click: not done" }.count, 6, lines.joined(separator: "\n"))
+    }
+
+    /// Codex review of 1.5.3 (F3): a look the loop refuses itself — `recall` while a player's act is required, or a
+    /// look already failed on this page — is a refused try like any other; only a look that ran stays out of the count.
+    func testALookTheLoopRefusesCountsTowardTheCeiling() async throws {
+        let recall = #"[{"recall":{"question":"the user's email"}}]"#
+        let brain = ScriptedBrain(Array(repeating: .actions(recall), count: 8)
+                                  + [.actions(#"[{"done":{"text":"x","success":false}}]"#)])
+        let hands = FakeHands([page("app:com.example.preview", [element(1, "button", "Zoom In")])])
+        var lines: [String] = []
+        let outcome = try await BrainLoop(goal: "Set the zoom to 125%", brain: brain, hands: hands, recall: { _ in [] },
+                                          settings: .init(requirePlaybackProof: true), log: { lines.append($0) },
+                                          place: .computer(app: "Preview")).run()
+        XCTAssertEqual(outcome.ending, .notDone)
+        XCTAssertEqual(brain.asked.count, 6, "the sixth refused look in a row ends the errand")
+        XCTAssertTrue(outcome.answer.contains("my last 6 tries did not go through"), outcome.answer)
+    }
+
+    /// Its brother: a refused act the loop never counted before still does not end an errand that keeps getting
+    /// somewhere — an act that goes through starts the count again.
+    func testAnActThatGoesThroughStartsTheLoopsRefusalCountAgain() async throws {
+        let click = #"[{"click":{"index":1}}]"#
+        let wait = #"[{"wait":{"seconds":1}}]"#
+        let focus = #"[{"focus_window":{"window":1}}]"#
+        let steps: [ProLLMClient.Outcome] = Array(repeating: .actions(click), count: 5) + [.actions(focus)]
+            + Array(repeating: .actions(click), count: 5) + [.actions(wait), .actions(#"[{"done":{"text":"x","success":false}}]"#)]
+        let brain = ScriptedBrain(steps)
+        let hands = FakeHands([page("app:com.example.preview", [element(1, "button", "Zoom In")])])
+        let outcome = try await BrainLoop(goal: "Set the zoom to 125%", brain: brain, hands: hands, recall: { _ in [] },
+                                          settings: .init(requirePlaybackProof: true), log: { _ in },
+                                          place: .computer(app: "Preview")).run()
+        XCTAssertEqual(brain.asked.count, steps.count, "five refusals, an act that went through, five more: no ceiling")
+        XCTAssertEqual(outcome.answer, "x")
+    }
+
+    /// A refusal of the loop's own changes nothing on the screen: the step's next action still runs, as before.
+    func testAnActTheLoopRefusedLeavesTheStepsNextActionToRun() async throws {
+        let brain = ScriptedBrain([.actions(#"[{"menu":{"path":"View > Zoom In"}},{"focus_window":{"window":1}}]"#),
+                                   .actions(#"[{"done":{"text":"x","success":false}}]"#)])
+        let hands = FakeHands([page("app:com.example.preview", [element(1, "button", "Zoom In")])])
+        _ = try await BrainLoop(goal: "Play the video", brain: brain, hands: hands, recall: { _ in [] },
+                                settings: .init(requirePlaybackProof: true), log: { _ in },
+                                place: .computer(app: "Preview")).run()
+        XCTAssertEqual(hands.screenActions, [.focusWindow(1)])
+        XCTAssertFalse(brain.state(2).contains("Remaining actions skipped"), brain.state(2))
+    }
+
     func testTheComputerJudgeSeesTheStartingDocumentAndFreshSafeControls() async throws {
         let brain = ScriptedBrain([.actions(#"[{"click":{"index":1}}]"#),
                                    .actions(#"[{"done":{"text":"The next video is playing.","success":true}}]"#)])
@@ -581,6 +667,44 @@ extension BrainLoopTests {
             XCTAssertTrue(hands.screenActions.isEmpty)
             XCTAssertTrue(brain.state(2).contains("not available"))
         }
+    }
+
+    /// In a window the brain's memory is its own working note — window numbers, element indexes, what to try next:
+    /// never the errand's answer so far. The host hears none of it, and an errand ended by an error answers nothing
+    /// (TASK-3.12: a stopped errand's result showed the note). On the web the memory is what the brain found, and
+    /// is heard (`testTheHostsCeilingEndsTheErrandAndWhatWasKeptIsHeard`).
+    func testInAWindowTheBrainsMemoryIsNeverTheAnswerSoFar() async throws {
+        let note = "Notes in front (window 48538). Cmd+N not confirmed; use File > New Note."
+        let step = ProLLMClient.Outcome.actions(#"[{"wait": {"seconds": 0}}]"#, memory: note)
+        let down = ProLLMClient.Outcome.unavailable(retryAfter: nil)
+        for place: BrainPlace in [.window(app: "Notes"), .computer(app: "Notes")] {
+            let hands = FakeHands([form])
+            hands.maxSteps = 2
+            var kept: [String] = []
+            do {
+                _ = try await BrainLoop(goal: "Write the numbers", brain: ScriptedBrain([step, step]), hands: hands,
+                                        recall: { _ in [] }, log: { _ in }, kept: { kept.append($0) }, place: place).run()
+                XCTFail("the ceiling must end the errand")
+            } catch {
+                XCTAssertTrue(error is CeilingForTest)
+            }
+            XCTAssertEqual(kept, [], "\(place)")
+
+            let ended = try await BrainLoop(goal: "Write the numbers", brain: ScriptedBrain([step, down, down, down]),
+                                            hands: FakeHands([form]), recall: { _ in [] }, log: { _ in },
+                                            place: place).run()
+            XCTAssertEqual(ended.ending, .error)
+            XCTAssertEqual(ended.answer, "", "\(place)")
+        }
+    }
+
+    /// On the web an errand ended by an error answers with what the brain kept: what it found so far.
+    func testOnTheWebAnErrandEndedByAnErrorAnswersWithWhatTheBrainKept() async throws {
+        let down = ProLLMClient.Outcome.unavailable(retryAfter: nil)
+        let brain = ScriptedBrain([.actions(#"[{"scroll": {}}]"#, memory: "Found 3 so far."), down, down, down])
+        let outcome = try await loop(brain, FakeHands([form])).run()
+        XCTAssertEqual(outcome.ending, .error)
+        XCTAssertEqual(outcome.answer, "Found 3 so far.")
     }
 
     /// The browser's errand is offered the browser's tool and told the browser's instruction, as before.

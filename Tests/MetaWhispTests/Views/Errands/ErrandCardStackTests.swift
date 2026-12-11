@@ -97,6 +97,34 @@ final class ErrandCardStackTests: XCTestCase {
         XCTAssertTrue(timers.isEmpty, "a running errand's card never fades")
     }
 
+    /// TASK-3.12 — the card of an errand in an app's window names that app, from the service's own events, while
+    /// it works and once it was stopped: no Chrome tab is involved. A browser errand's card names Chrome as before.
+    func testTheCardOfAnErrandInAnAppsWindowNamesThatApp() async {
+        let h = AgentServiceHarness()
+        defer { h.cleanUp() }
+        let service = h.makeService()
+        let stack = makeStack()
+        observe(stack, service.events, service)
+        let notes = WindowTarget(pid: 4_242, launched: nil, bundleID: "com.example.notes", app: "Notes")
+        for place in [ErrandPlace.computer(notes), .window(notes)] {
+            let id = service.start(goal: "Write the numbers", origin: chat, place: place).id!
+            let run = await h.runner(for: id)
+            run?.say(.working(title: "Write the numbers", done: 0, wanted: nil))
+            XCTAssertEqual(card(stack, id).map { ErrandLiveRow.lines(of: $0) }, ["WORKING", "Notes", "Write the numbers"])
+            service.stop(id)
+            XCTAssertEqual(card(stack, id).map { ErrandLiveRow.lines(of: $0) }, ["STOPPED", "Notes", "Stopped."])
+        }
+
+        h.link.connect()
+        let web = service.start(goal: "Find shops", origin: chat).id!
+        let run = await h.runner(for: web)
+        run?.say(.working(title: "Find shops", done: 0, wanted: nil))
+        XCTAssertEqual(card(stack, web).map { ErrandLiveRow.lines(of: $0) },
+                       ["WORKING", "Chrome · background tab", "Find shops"])
+        service.stop(web)
+        XCTAssertEqual(card(stack, web).map { ErrandLiveRow.lines(of: $0) }, ["STOPPED", "Chrome", "Stopped."])
+    }
+
     /// The service tells a waiting errand its place at once and a started one
     /// a moment later: the cards keep the queue's order whatever came first —
     /// the errands that run or ran, as they came, then the line by place.

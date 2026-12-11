@@ -22,8 +22,7 @@ struct ChatView: View {
     /// ITER-047 Element B / ITER-051 F1.5 — chat unlocks via key, Pro, OR a
     /// ready local model (matches ChatService.hasLLMAccess).
     private var hasLLMAccess: Bool {
-        LLMAccess.hasForChat(apiKey: settings.activeAPIKey, isPro: license.isPro,
-                             localReady: localLLM.isReady)
+        LLMAccess.hasForChat(route: TextRoute.current())
     }
 
     var body: some View {

@@ -48,8 +48,9 @@ final class StopOutcomeTests: XCTestCase {
         }
     }
 
-    func testTheNextEventsStartIsATransition() {
-        XCTAssertEqual(StopOutcome.of(stopReason: "back-to-back-eventID:E@1"), .transition)
+    /// TASK-46 — the person moved to another call: not a refusal, not the app's own end.
+    func testAMoveToAnotherCallIsATransition() {
+        XCTAssertEqual(StopOutcome.of(stopReason: "call-changed:com.google.chrome"), .transition)
     }
 
     func testTheAppsOwnEndIsEnded() {

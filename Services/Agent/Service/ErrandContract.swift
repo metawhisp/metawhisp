@@ -189,6 +189,9 @@ struct ErrandOutcome: Codable, Equatable {
     /// any other errand, and in an outcome kept before.
     let form: FormEnding?
     let playbackChoices: [PlaybackChoice]?
+    /// The provider the errand thought on, by its name, when it was the user's own (TASK-38): its failures are that
+    /// provider's, and are said so. Nil on MetaWhisp's server, and in an outcome kept before.
+    var provider: String? = nil
 
     init(ending: ErrandRecord.Ending, answer: String?, sources: [URL], sheet: URL?, rows: Int, notRun: NotRun? = nil,
          failure: ErrandRecord.Failure? = nil, retryAt: Date? = nil, sheetFailure: SheetFailure? = nil,
@@ -209,8 +212,10 @@ struct ErrandOutcome: Codable, Equatable {
     /// This outcome with the errand's Sheet, when it names none.
     func withSheet(_ made: URL?) -> ErrandOutcome {
         guard sheet == nil, let made else { return self }
-        return ErrandOutcome(ending: ending, answer: answer, sources: sources, sheet: made, rows: rows,
-                             notRun: notRun, failure: failure, retryAt: retryAt, sheetFailure: sheetFailure, form: form, playbackChoices: playbackChoices)
+        var copy = ErrandOutcome(ending: ending, answer: answer, sources: sources, sheet: made, rows: rows,
+                                 notRun: notRun, failure: failure, retryAt: retryAt, sheetFailure: sheetFailure, form: form, playbackChoices: playbackChoices)
+        copy.provider = provider
+        return copy
     }
 }
 
@@ -285,4 +290,14 @@ enum ErrandPlace: Equatable, Sendable {
     case web
     case window(WindowTarget)
     case computer(WindowTarget?)
+
+    /// The app whose window the errand was asked in: what its card names in place of Chrome. Nil for an errand in
+    /// the browser, and when no app could be told.
+    var app: String? {
+        switch self {
+        case .web: nil
+        case .window(let target): target.app
+        case .computer(let target): target?.app
+        }
+    }
 }

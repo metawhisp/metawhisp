@@ -25,15 +25,15 @@ import SwiftData
 ///      showed it dropped 14 days of work in Claude / Safari / Chrome /
 ///      Arc on the floor (all non-composing) → 1 surfaced insight in 14
 ///      days.
-///   2. Build activity summary from last hour's `ScreenContext`.
+///   2. Look up what this Mac already holds about this window
+///      (`HintLocalLookup`): open tasks, memories, earlier screens.
 ///   3. Call `InsightAssistantService.evaluate(...)` — the LLM is the
 ///      filter. It either returns an insight or `nil`.
 ///   4. Persist returned insight via `InsightStorage` (cross-restart dedup).
 ///   5. Push as a single-line `.proactive` MWNotification.
 ///
-/// ITER-027.6 (future) adds a vision pass + 2-phase SQL tool loop for
-/// deeper-context insights ("you stashed changes 2h ago" needs the LLM
-/// to be able to query terminal OCR from an hour back).
+/// ITER-027.6 adds a vision pass for deeper-context insights ("you stashed
+/// changes 2h ago" needs the frame looked at, not only its text).
 @MainActor
 final class ProactiveContextService: ObservableObject {
     @Published var isRunning = false
@@ -49,35 +49,6 @@ final class ProactiveContextService: ObservableObject {
     /// Min OCR chars to bother the LLM. Tiny windows have nothing to
     /// reason about; saves a proxy call.
     private let minContextChars = 80
-
-    /// How many minutes back the activity summary covers. Reference: 60.
-    private let activityLookbackMinutes: TimeInterval = 60
-
-    /// ITER-027.6 — how far back the investigation tools can search, and the
-    /// record cap that bounds the in-memory snapshot array handed to the loop.
-    private let investigationLookbackMinutes: TimeInterval = 120
-    private let investigationMaxSnapshots = 400
-
-    /// Fetch the last 2h of screen contexts (newest first) for the
-    /// investigation loop. Empty array → assistant falls back to the legacy
-    /// single-pass path.
-    private func fetchHistorySnapshots(now: Date) -> [InsightInvestigator.Snapshot] {
-        guard let container = modelContainer else { return [] }
-        let cutoff = now.addingTimeInterval(-investigationLookbackMinutes * 60)
-        var descriptor = FetchDescriptor<ScreenContext>(
-            predicate: #Predicate { $0.timestamp >= cutoff },
-            sortBy: [SortDescriptor(\.timestamp, order: .reverse)]
-        )
-        descriptor.fetchLimit = investigationMaxSnapshots
-        let context = ModelContext(container)
-        guard let rows = try? context.fetch(descriptor) else { return [] }
-        return rows.map {
-            InsightInvestigator.Snapshot(
-                time: $0.timestamp, app: $0.appName,
-                window: $0.windowTitle, ocr: $0.ocrText
-            )
-        }
-    }
 
     func configure(modelContainer: ModelContainer,
                    insightAssistant: InsightAssistantService) {
@@ -108,20 +79,57 @@ final class ProactiveContextService: ObservableObject {
 
     func invalidatePendingWork() {
         purgeEpoch += 1
-        runQueue.cancelAll()
+        scheduler.invalidate()
     }
 
-    /// ITER-066 follow-up (Codex P0) — the newest-value queue, actually wired.
-    /// It was written, tested and then left as dead code while production kept
-    /// the `guard !isRunning` drop, which discards exactly the screens the
-    /// user moves to during a slow model call.
-    private var runQueue = ScreenAgentRunQueue<ScreenContext>()
+    /// Runs started, per local day and how far apart. Every saved screen used
+    /// to start a paid run; this counts the runs themselves.
+    private let runLedger = HintRunLedger()
 
-    /// One run's journal handle, shared between the run and ITS watchdog and
-    /// nobody else. A service-level field here let a cancelled run's watchdog
-    /// read the successor's handle and expire the wrong row (Codex).
-    final class RunHandleBox {
-        var id: UUID?
+    /// When a run may start: once per window arrival, after the user stayed
+    /// there, inside the run budget. It owns the queue, the busy retry and the
+    /// watchdog; a run reserves its budget through the ticket it is handed.
+    private lazy var scheduler = HintRunScheduler<ScreenContext>(
+        ledger: runLedger,
+        environment: .init(
+            now: { Date() },
+            visitOf: { ctx in
+                guard let screen = AppDelegate.shared?.screenContext,
+                      let visit = screen.visitIdentity(for: ctx.id) else { return nil }
+                return (visit.id, screen.opensVisit(ctx.id))
+            },
+            presence: { AppDelegate.shared?.screenContext.presentVisit },
+            mayRun: { [weak self] in (self?.screenAgentIsOn ?? false) && UltraFeatures.isOn() },
+            isRecording: { AppDelegate.shared?.meetingRecorder.isRecording ?? false },
+            cardPacingWait: { [weak self] in self?.cardPacingWait ?? 0 },
+            limits: { [weak self] in (self?.pacing ?? .balanced).runLimits },
+            isAssistantBusy: { [weak self] in self?.insightAssistant?.isEvaluating == true },
+            sleep: { seconds in
+                try? await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1_000_000_000))
+            },
+            // The journal hears about the timeout too — only a row still
+            // "running" is marked, and a late real completion overwrites it as
+            // `completedLate`. The ticket belongs to that one run alone.
+            onDeadline: { ticket in
+                if let id = ticket.journalID {
+                    AppDelegate.shared?.screenAgentDelivery?.expireRun(runID: id)
+                }
+            }),
+        perform: { [weak self] ctx, ticket in
+            await self?.evaluateAndSurface(ctx: ctx, ticket: ticket)
+        })
+
+    /// ITER-070 — one pacing choice governs runs and cards alike.
+    private var pacing: ScreenAgentPacing {
+        ScreenAgentPacing(rawValue: settings.screenAgentPacing) ?? .balanced
+    }
+
+    /// Seconds until a card may be shown again; 0 when it may. A run whose card
+    /// could not be shown is not worth paying for, so the run waits for it.
+    private var cardPacingWait: TimeInterval {
+        guard let since = AppDelegate.shared?.screenAgentDelivery?.secondsSinceLastPresented
+        else { return 0 }
+        return max(0, pacing.minimumSecondsBetween - since)
     }
 
 
@@ -130,117 +138,20 @@ final class ProactiveContextService: ObservableObject {
     private var screenAgentIsOn: Bool {
         ScreenAgentDeliveryService.featureIsOn(
             agentEnabled: settings.proactiveEnabled,
-            captureEnabled: settings.screenContextEnabled,
+            captureEnabled: settings.screenContextOn,
             hasScreenPermission: CGPreflightScreenCaptureAccess())
     }
 
-    /// The user's own open work, assembled for the prompt.
-    ///
-    /// Ported filter: rejected and unconfirmed rows stay out of prompts. A fact
-    /// the user has not agreed to is not something to reason from, and shipping
-    /// one back at them as if it were established is how a guess becomes a
-    /// quote.
-    private func buildContextPack() -> InsightContextPack {
-        guard let container = modelContainer else { return InsightContextPack() }
-        let context = ModelContext(container)
-        var pack = InsightContextPack()
-
-        var taskDescriptor = FetchDescriptor<TaskItem>(
-            predicate: #Predicate { !$0.isDismissed && !$0.completed },
-            sortBy: [SortDescriptor(\.createdAt, order: .reverse)])
-        taskDescriptor.fetchLimit = InsightContextPack.maxTasks * 2
-        let tasks = (try? context.fetch(taskDescriptor))?
-            .filter { $0.status != "staged" && $0.status != "dismissed" } ?? []
-        pack.tasks = tasks.prefix(InsightContextPack.maxTasks).map {
-            .init(id: "t-\($0.id.uuidString.prefix(8))",
-                  text: InsightContextPack.clip($0.taskDescription))
-        }
-
-        var memoryDescriptor = FetchDescriptor<UserMemory>(
-            predicate: #Predicate { !$0.isDismissed && !$0.needsReview },
-            sortBy: [SortDescriptor(\.createdAt, order: .reverse)])
-        memoryDescriptor.fetchLimit = InsightContextPack.maxMemories * 3
-        let memories = (try? context.fetch(memoryDescriptor)) ?? []
-        for memory in memories {
-            let entry = InsightContextPack.Entry(
-                id: "m-\(memory.id.uuidString.prefix(8))",
-                text: InsightContextPack.clip(memory.headline ?? memory.content))
-            // What the user stated about themselves is kept apart from what the
-            // app worked out. Merging them lets an inference be quoted back with
-            // the authority of something the user actually said.
-            if memory.kind == "stated" || memory.category == "user" {
-                pack.stated.append(entry)
-            } else {
-                pack.inferred.append(entry)
-            }
-        }
-        return pack.bounded()
-    }
-
+    /// Called for every saved screen the fanout passes on. Starts nothing by
+    /// itself: the scheduler opens a dwell on a window arrival and keeps the
+    /// newest screen of that visit for the run.
     func onNewContext(_ ctx: ScreenContext) {
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            if case .startNow(let token, let permit) = self.runQueue.submit(ctx, at: Date()) {
-                await self.drive(token, permit: permit)
-            }
-        }
-    }
-
-    /// Run one context, then whatever was newest while it ran. Depth is
-    /// bounded: the queue holds at most one pending context.
-    ///
-    /// The deadline is enforced over the ACTIVE call too, not only the queue:
-    /// a stuck transport used to own the runner for its full timeout, so the
-    /// screens the user moved to meanwhile sat pending far past any deadline.
-    /// The watchdog finishes the run's queue slot at the deadline; the late
-    /// completion then reports in with a stranger's permit and is ignored.
-    /// The late RESULT may still surface — but only through the same guards
-    /// every result passes (still the accepted screen, purge epoch, toggles),
-    /// which is freshness by identity, not by clock.
-    private func drive(_ ctx: ScreenContext,
-                       permit: ScreenAgentRunQueue<ScreenContext>.RunPermit) async {
-        isRunning = true
-        let handleBox = RunHandleBox()
-        let watchdog = Task { @MainActor [weak self] in
-            try? await Task.sleep(
-                nanoseconds: UInt64(ScreenAgentTimingPolicy.endToEndDeadline * 1_000_000_000))
-            guard !Task.isCancelled, let self else { return }
-            NSLog("[Proactive] run past deadline — releasing the queue")
-            // The journal hears about the timeout too — only a row still
-            // "running" is marked, and a late real completion overwrites it
-            // as `completedLate`. The box belongs to THIS run alone.
-            if let handle = handleBox.id {
-                AppDelegate.shared?.screenAgentDelivery?.expireRun(runID: handle)
-            }
-            await self.settleQueue(finishing: permit)
-        }
-        await evaluateAndSurface(ctx: ctx, runHandleBox: handleBox)
-        watchdog.cancel()
-        await settleQueue(finishing: permit)
-    }
-
-    /// One place decides what a finished (or expired) run means for the queue.
-    /// Both the normal completion and the watchdog land here; the permit makes
-    /// the second arrival a no-op, so they cannot double-start or double-stop.
-    private func settleQueue(
-        finishing permit: ScreenAgentRunQueue<ScreenContext>.RunPermit) async {
-        switch runQueue.finish(permit, at: Date()) {
-        case .startNow(let next, let nextPermit):
-            await drive(next, permit: nextPermit)
-        case .expired(let dropped):
-            isRunning = runQueue.isRunning
-            NSLog("[Proactive] pending context expired unshown (%@)", dropped.appName)
-        default:
-            // A stale watchdog or late completion must not stop a successor
-            // run the other party already started.
-            isRunning = runQueue.isRunning
-        }
+        scheduler.note(ctx)
     }
 
     // MARK: - Pipeline
 
-    private func evaluateAndSurface(ctx: ScreenContext,
-                                    runHandleBox: RunHandleBox = RunHandleBox()) async {
+    private func evaluateAndSurface(ctx: ScreenContext, ticket: HintRunTicket) async {
         // ITER-064A.9 — snapshot before any await, checked again after the model
         // call: the user can delete their screen history mid-flight.
         let epoch = purgeEpoch
@@ -251,19 +162,15 @@ final class ProactiveContextService: ObservableObject {
         // a relaunch mid-run.
         let runID = ctx.id
         // ── Hard gates ────────────────────────────────────────────────
-        guard settings.proactiveEnabled, settings.screenContextEnabled else { return }
+        guard settings.proactiveEnabled, settings.screenContextOn else { return }
         // Codex P0 — the fanout defers through unstructured tasks, so a
         // context can arrive here AFTER «Delete screen history» ran between
         // dispatch and start. Its OCR describes rows that no longer exist and
         // must not reach a model. After a purge there is no accepted screen,
         // so the identity check refuses exactly the smuggled context.
         guard AppDelegate.shared?.screenContext.lastAcceptedContextID == ctx.id else { return }
-        // ITER-070 follow-up (Codex) — one pacing choice governs the cost gate
-        // too. The legacy cooldown sat in front of the delivery gate, so
-        // "Frequent" was silently overridden by whatever the old slider said.
-        let pacing = ScreenAgentPacing(rawValue: settings.screenAgentPacing) ?? .balanced
-        if let since = AppDelegate.shared?.screenAgentDelivery?.secondsSinceLastPresented,
-           since < pacing.minimumSecondsBetween { return }
+        // Card pacing, the run budget and a busy assistant are the scheduler's
+        // to decide; it re-checks them right before handing the run here.
         guard ctx.ocrText.count >= minContextChars else { return }
         guard !isBlacklisted(appName: ctx.appName) else { return }
         // No composing-app whitelist (removed 2026-05-11). The LLM is the
@@ -273,8 +180,7 @@ final class ProactiveContextService: ObservableObject {
         // contexts they don't want analyzed (banking, password vaults, etc).
         guard let assistant = insightAssistant,
               let storage = insightStorage else { return }
-        guard let licenseKey = LicenseService.shared.licenseKey,
-              !licenseKey.isEmpty else {
+        guard let licenseKey = LicenseService.shared.aiKey else {
             // Pro-only feature; quietly no-op for free tier.
             return
         }
@@ -289,19 +195,18 @@ final class ProactiveContextService: ObservableObject {
         // let overlapping runs close each other with the wrong outcome.
         let journal = AppDelegate.shared?.screenAgentDelivery
         let runHandle = journal?.beginRun(
-            contextID: ctx.id, trigger: "contextAccepted",
+            contextID: ctx.id, trigger: "visitDwell",
             deadlineAt: Date().addingTimeInterval(ScreenAgentTimingPolicy.endToEndDeadline))
-        runHandleBox.id = runHandle
+        ticket.journalID = runHandle
         var runOutcome = "abandoned"
         var runEvidence: [String] = []
         // Which rule sheet this run actually used. The row opens before the
-        // route is chosen — history is fetched further down — so this stays
-        // empty until the assistant reports back, and empty means "not
-        // measured", never "the default one" (Codex).
+        // model is asked, so this stays empty until the assistant reports back,
+        // and empty means "not measured", never "the default one" (Codex).
         var runPromptVersion = ""
         // What the run cost, read off the assistant after it returns. Filled in
-        // even when the run produced nothing — a gate skip is the cheapest run
-        // there is and the most important one to be able to count.
+        // even when the run produced nothing — a run that ended before the
+        // request is the cheapest there is and still worth counting.
         var runTally = ScreenAgentRunMetrics.Tally()
         defer {
             if let runHandle {
@@ -312,62 +217,51 @@ final class ProactiveContextService: ObservableObject {
             }
         }
 
-        // The watchdog's successor lands while the previous evaluation still
-        // owns the assistant; its re-entrancy guard would return nil and this
-        // run would be journaled "noProposal" — an invented decision about an
-        // analysis that never ran (Codex).
-        if insightAssistant?.isEvaluating == true {
-            runOutcome = "assistantBusy"
-            NSLog("[Proactive] assistant busy — run ends assistantBusy")
+        // ── What this Mac already knows about this window ────────────
+        // Read before the budget is spent: the visit on screen says where
+        // "earlier" begins, and a window the user has since left has no start
+        // to count from.
+        guard let container = modelContainer,
+              let visitStart = AppDelegate.shared?.screenContext.visitStartedAt(for: ctx.id) else {
+            runOutcome = "visitGone"
             return
         }
-
-        // ── Activity summary (last hour) ─────────────────────────────
-        let now = Date()
-        let lookbackStart = now.addingTimeInterval(-activityLookbackMinutes * 60)
-        let activitySummary = buildActivitySummary(from: lookbackStart, to: now)
+        let pack = HintLocalLookup.lookup(in: ModelContext(container), appName: ctx.appName,
+                                          windowTitle: ctx.windowTitle.isEmpty ? nil : ctx.windowTitle,
+                                          visitStartedAt: visitStart)
+        // D1 (owner, 2026-12-07): nothing on this Mac about this window → no request.
+        // The visit is spent (the scheduler never runs a visit twice), the budget is not.
+        guard !pack.isEmpty else {
+            runOutcome = "noLocalContext"
+            NSLog("[Proactive] nothing on this Mac about %@ — no model request", ctx.appName)
+            return
+        }
+        NSLog("[Proactive] run start in %@: %d chars OCR, pack %d tasks / %d stated / %d inferred / %d earlier screens",
+              ctx.appName, ctx.ocrText.count, pack.tasks.count, pack.stated.count,
+              pack.inferred.count, pack.pastScreens.count)
 
         // ── LLM call (the actual filter) ─────────────────────────────
-        // ITER-027.6 — hand the assistant 2h of screen history so it can
-        // INVESTIGATE with tools instead of echoing the current frame.
-        let insight: ExtractedInsight?
-        let history = fetchHistorySnapshots(now: now)
-        NSLog("[Proactive] run start in %@: %d chars OCR, %d history snapshots, activity summary %d chars", ctx.appName, ctx.ocrText.count, history.count, activitySummary.count)
-        // ITER-069 §5 — the investigator may reach into the user's own store,
-        // read-only, one call per kind, through the same executor MetaChat
-        // already trusts with its privacy filters. Nothing here may mutate.
-        let toolExecutor = AppDelegate.shared?.chatService.toolExecutor
-        let contextPack = buildContextPack()
+        // The run budget is spent here and nowhere else, right before the one
+        // request it pays for. A refusal or a ledger that cannot be written
+        // means no request (fail closed).
+        do {
+            try ticket.reserve()
+        } catch {
+            runOutcome = "budgetRefused"
+            NSLog("[Proactive] run budget refused — no model request")
+            return
+        }
         let evaluation = await assistant.evaluate(
             appName: ctx.appName,
             windowTitle: ctx.windowTitle.isEmpty ? nil : ctx.windowTitle,
             ocr: ctx.ocrText,
-            activitySummary: activitySummary,
             licenseKey: licenseKey,
-            history: history,
-            searchTasks: toolExecutor.map { executor in
-                { query in
-                    let result = await executor.executeReadOnly(
-                        .init(id: nil, tool: "searchTasks", args: ["query": query, "limit": "8"]))
-                    // Codex P1 — a failure summary is not evidence.
-                    return result.ok ? result.summary : "Error: task search failed"
-                }
-            },
-            searchMemories: toolExecutor.map { executor in
-                { query in
-                    let result = await executor.executeReadOnly(
-                        .init(id: nil, tool: "searchMemories", args: ["query": query, "limit": "8"]))
-                    return result.ok ? result.summary : "Error: memory search failed"
-                }
-            },
-            // The model had these as tools for its whole life and called them
-            // zero times in thirty-six comments. It is not asked any more.
-            context: contextPack
+            context: pack
         )
-        insight = evaluation?.insight
+        let insight: ExtractedInsight? = evaluation?.insight
         runPromptVersion = evaluation?.promptVersion ?? ""
         runTally = assistant.tally
-        NSLog("[Proactive] evaluated in %dms: gate=%@ score=%.2f (%dms), model calls=%d, tool turns=%d, proposal=%d", runTally.totalMilliseconds, runTally.gateOutcome.rawValue, runTally.gateScore, runTally.gateMilliseconds, runTally.textModelCallCount, runTally.toolTurnCount, insight == nil ? 0 : 1)
+        NSLog("[Proactive] evaluated in %dms: model calls=%d, vision calls=%d, proposal=%d", runTally.totalMilliseconds, runTally.textModelCallCount, runTally.visionModelCallCount, insight == nil ? 0 : 1)
 
         guard let insight else {
             runOutcome = "noProposal"
@@ -377,21 +271,19 @@ final class ProactiveContextService: ObservableObject {
         // ITER-066 — the director decides, not the producer. Everything above
         // this line proposes; nothing above it may interrupt the user.
         //
-        // The insight path predates evidence refs, so the runtime issues one
-        // reference for the screen this run is about and the claim is checked
-        // against it. That is narrower than the full allowlist ITER-066
-        // describes, and deliberately so: it catches the failure that actually
-        // shipped — a comment asserting something the current screen does not
-        // say — rather than pretending a richer contract exists.
         // ITER-066 — production and the replay deck share this adapter, so a
         // fixture exercises the exact bridge a live insight crosses.
-        // Codex P0 — the investigator reads history, so history is legitimate
-        // evidence. Citing only the current screen silenced every historical
-        // insight wholesale as "ungrounded": the claim was true, the runtime
+        // Codex P0 — the pack the model was shown is legitimate evidence.
+        // Citing only the current screen silenced every insight resting on the
+        // user's own records as "ungrounded": the claim was true, the runtime
         // had simply thrown away where it came from.
+        // A claim is grounded on the screen as the model was shown it: the
+        // title and the clipped text. Echo and contradiction checks below
+        // still read the whole screen, because the user sees all of it.
+        let shownScreen = InsightPrompts.shownScreen(
+            windowTitle: ctx.windowTitle.isEmpty ? nil : ctx.windowTitle, ocr: ctx.ocrText)
         let (evidence, evidenceIDs) = ScreenAgentCandidateAdapter.evidence(
-            contextID: ctx.id, ocrText: ctx.ocrText, history: history,
-            retrieved: evaluation?.retrieved ?? [])
+            contextID: ctx.id, ocrText: shownScreen, pack: pack)
         let candidate = ScreenAgentCandidateAdapter.candidate(from: insight, citing: evidenceIDs)
         var decision = ScreenAgentDirector.decide(
             candidates: [candidate],
@@ -422,12 +314,12 @@ final class ProactiveContextService: ObservableObject {
                         // the permission, so revoking Screen Recording mid-call
                         // left the vision facts usable.
                         && self?.screenAgentIsOn == true
-                })
+                },
+                requestSent: { runTally.visionModelCallCount += 1 })
             if case .facts(let facts) = outcome, !facts.isEmpty {
             NSLog("[Proactive] vision answered with %d facts", facts.count)
                 let (seeingEvidence, seeingIDs) = ScreenAgentCandidateAdapter.evidence(
-                    contextID: ctx.id, ocrText: ctx.ocrText,
-                    history: history, visualFacts: facts)
+                    contextID: ctx.id, ocrText: shownScreen, pack: pack, visualFacts: facts)
                 var seeingCandidate = ScreenAgentCandidateAdapter.candidate(
                     from: insight, citing: seeingIDs)
                 // Only the facts that are ABOUT the claim license it — an
@@ -595,32 +487,6 @@ final class ProactiveContextService: ObservableObject {
         AppDelegate.shared?.screenAgentDelivery?
             .recentItems(limit: limit)
             .map(\.headline) ?? []
-    }
-
-    // MARK: - Activity summary
-
-    /// Pull last-hour `ScreenContext` rows from SwiftData and hand to the
-    /// pure-function builder. Bounds memory by capping fetch to recent
-    /// rows (the time predicate further filters in-window).
-    private func buildActivitySummary(from lookbackStart: Date, to now: Date) -> String {
-        guard let container = modelContainer else { return "" }
-        let mctx = ModelContext(container)
-        var desc = FetchDescriptor<ScreenContext>(
-            predicate: #Predicate { $0.timestamp > lookbackStart && $0.timestamp <= now },
-            sortBy: [SortDescriptor(\.timestamp, order: .reverse)]
-        )
-        // 60 minutes × 1 frame / 30s = 120 max in a heavy session; cap at
-        // 500 to be safe against bursty captures.
-        desc.fetchLimit = 500
-        let rows = (try? mctx.fetch(desc)) ?? []
-        let mapped = rows.map { ctx in
-            ActivitySummaryBuilder.Row(
-                appName: ctx.appName,
-                windowTitle: ctx.windowTitle,
-                timestamp: ctx.timestamp
-            )
-        }
-        return ActivitySummaryBuilder.build(rows: mapped, lookbackStart: lookbackStart, now: now)
     }
 
     // MARK: - App gating

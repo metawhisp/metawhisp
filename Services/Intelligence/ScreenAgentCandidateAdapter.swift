@@ -12,15 +12,18 @@ enum ScreenAgentCandidateAdapter {
 
     static let evidenceID = "e1"
 
-    /// The runtime issues the evidence; the model never gets to. History rides
-    /// along because the investigator reads it: a claim drawn from a record
-    /// the model was genuinely shown is grounded, and citing only the current
-    /// screen silenced every historical insight wholesale (Codex P0).
+    /// A hint run's evidence: the screen, the year, and exactly the bounded
+    /// pack the model was shown, by the ids it was shown them under. Both of
+    /// the director's passes are built from the same pack, so a claim resting
+    /// on the user's own record stays grounded when the frame is also checked.
+    ///
+    /// The runtime issues the evidence; the model never gets to. A claim drawn
+    /// from a record the model was genuinely shown is grounded, and citing only
+    /// the current screen silenced every such insight wholesale (Codex P0).
     static func evidence(
         contextID: UUID,
         ocrText: String,
-        history: [InsightInvestigator.Snapshot] = [],
-        retrieved: [InsightInvestigator.RetrievedRef] = [],
+        pack: InsightContextPack = InsightContextPack(),
         visualFacts: [ScreenAgentVisionResponse.VisualFact] = [],
         now: Date = Date()
     ) -> (evidence: ScreenAgentEvidence, ids: [String]) {
@@ -33,13 +36,10 @@ enum ScreenAgentCandidateAdapter {
         // Year only: a full date would let "25" ground an invented count.
         let year = Calendar.current.component(.year, from: now)
         refs.append(.init(id: "d0", contextID: contextID, text: "current year: \(year)"))
-        for (index, snapshot) in history.prefix(400).enumerated() {
-            refs.append(.init(id: "h\(index)", contextID: contextID, text: snapshot.ocr))
-        }
-        // ITER-069 — what the investigator pulled from the user's own store.
-        // A claim grounded in a stored requirement or task is grounded.
-        for ref in retrieved {
-            refs.append(.init(id: ref.id, contextID: contextID, text: ref.text))
+        // ITER-069 — what the model was shown of the user's own store. A claim
+        // grounded in a stored requirement or task is grounded.
+        for entry in pack.allEntries {
+            refs.append(.init(id: entry.id, contextID: contextID, text: entry.text))
         }
         // ITER-069 — what the vision model verified about this exact frame.
         // Server-issued IDs; the model never mints its own.

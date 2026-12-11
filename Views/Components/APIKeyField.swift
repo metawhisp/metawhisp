@@ -9,12 +9,15 @@ import SwiftUI
 struct APIKeyField: View {
     private let placeholder: String
     private let key: ReferenceWritableKeyPath<AppSettings, String>
+    /// TASK-30 — the provider refused the stored key: its dot is red, not green.
+    private let refused: Bool
     @ObservedObject private var settings = AppSettings.shared
     @State private var draft = ""
 
-    init(_ placeholder: String, key: ReferenceWritableKeyPath<AppSettings, String>) {
+    init(_ placeholder: String, key: ReferenceWritableKeyPath<AppSettings, String>, refused: Bool = false) {
         self.placeholder = placeholder
         self.key = key
+        self.refused = refused
     }
 
     /// A stored key as Settings shows it: one bullet per hidden character, at most twenty, then the last four
@@ -58,7 +61,7 @@ struct APIKeyField: View {
                         .font(MW.mono)
                         .foregroundStyle(MW.textSecondary)
                     Spacer()
-                    Circle().fill(MW.ok).frame(width: 6, height: 6)
+                    Circle().fill(refused ? MW.recording : MW.ok).frame(width: 6, height: 6)
                     Button { settings[keyPath: key] = "" } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(MW.textMuted)

@@ -27,6 +27,17 @@ enum AgentDisclosure {
         Row(symbol: "exclamationmark.triangle", title: "To MetaWhisp, when an errand fails or gets stuck",
             body: "A report of the failure, in kinds and numbers only. Never your request, page text or what was typed."),
     ]
+    /// The rows for the route an errand thinks on (TASK-38): on the user's own key, their provider in place of
+    /// MetaWhisp's server — what is sent is the same, where it goes is theirs. The other rows are the approved ones.
+    static func rows(for route: AgentRoute?) -> [Row] {
+        guard case .ownKey(let setup)? = route else { return rows }
+        let name = setup.provider.displayName
+        return [Row(symbol: "key", title: "To \(name), with your own key",
+                    body: "Your request and the pages or windows: their address, text, controls and the values of "
+                        + "ordinary fields. \(name)'s model decides every step, writes what to type, reads them and "
+                        + "checks the result.")] + rows.dropFirst(2)
+    }
+
     static let allow = "Allow"
     static let notNow = "Not now"
     static let footer = "You can turn the agent off any time in Settings → Agent."
@@ -98,7 +109,8 @@ final class AgentDisclosureView: NSView {
     private let footerField = NSTextField(wrappingLabelWithString: AgentDisclosure.footer)
 
     /// `ownWindow`: the errand runs in MetaWhisp's own Chrome window, and the panel says so under its title.
-    init(ownWindow: Bool, onAllow: @escaping () -> Void, onNotNow: @escaping () -> Void) {
+    init(ownWindow: Bool, rows: [AgentDisclosure.Row] = AgentDisclosure.rows, onAllow: @escaping () -> Void,
+         onNotNow: @escaping () -> Void) {
         self.onAllow = onAllow
         self.onNotNow = onNotNow
         super.init(frame: NSRect(x: 0, y: 0, width: Self.width, height: 400))
@@ -119,7 +131,7 @@ final class AgentDisclosureView: NSView {
         configure(titleField, font: .systemFont(ofSize: 22, weight: .semibold))
         subtitleField.stringValue = ownWindow ? AgentDisclosure.ownWindow : ""
         configure(subtitleField, font: .systemFont(ofSize: 13))
-        for row in AgentDisclosure.rows {
+        for row in rows {
             let chip = PassThroughView()
             chip.wantsLayer = true
             chip.layer?.cornerRadius = 10
@@ -135,7 +147,7 @@ final class AgentDisclosureView: NSView {
             configure(body, font: .systemFont(ofSize: 13))
             rowViews.append((chip, icon, title, body))
         }
-        for _ in 1..<AgentDisclosure.rows.count {
+        for _ in 1..<rows.count {
             let line = PassThroughView()
             line.wantsLayer = true
             addSubview(line)
@@ -326,7 +338,8 @@ final class AgentDisclosureController {
     }
 
     private func show(_ way: AgentBrowser) {
-        let view = AgentDisclosureView(ownWindow: way == .ownWindow, onAllow: allow, onNotNow: notNow)
+        let view = AgentDisclosureView(ownWindow: way == .ownWindow, rows: AgentDisclosure.rows(for: AgentRoute.current()),
+                                       onAllow: allow, onNotNow: notNow)
         let room = Self.shadowRoom
         let size = NSSize(width: AgentDisclosureView.width + room * 2, height: view.measuredHeight + room * 2)
         let panel = self.panel ?? Self.makePanel()

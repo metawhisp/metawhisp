@@ -113,7 +113,7 @@ final class ModelPreparer: ObservableObject {
         statusWatch = Publishers.Merge4(modelManager.objectWillChange.map { _ in () },
                                         settings.objectWillChange.map { _ in () },
                                         coordinator.$loadedWhisperModelId.map { _ in () },
-                                        LicenseService.shared.$isPro.map { _ in () })
+                                        LicenseService.shared.$hasCloudDictation.map { _ in () })
             .receive(on: RunLoop.main)
             .sink { [weak self] in self?.coordinator.refreshStatusLine() }
         coordinator.refreshStatusLine()
@@ -145,6 +145,39 @@ final class ModelPreparer: ObservableObject {
         guard settings.transcriptionEngine == "cloud", !coordinator.usesCloud else { return }
         NSLog("[ModelPreparer] cloud is chosen but can't be used — the on-device engine stands in")
         prepareOnDeviceModel()
+    }
+
+    /// TASK-26 — the share of the period's cloud minutes left at which a speech model is fetched.
+    static let aheadOfLimitShare = 0.1
+
+    /// TASK-26 — dictation runs in the cloud on the plan's minutes, a tenth of them or less is left, and this Mac has no
+    /// speech model: one is fetched now, the best that fits, so dictation goes on without a wait — and as well — when
+    /// they run out. The pick, the engine and the upgrade plan stay the user's. Where it is not needed — a key of the
+    /// user's own, a model on disk, a download under way — nothing is fetched. One that fails is asked again with the
+    /// next counts.
+    func prepareAheadOfLimit(_ usage: LicenseService.UsageInfo) {
+        guard let count = usage.dictation ?? usage.shared, count.limit > 0,
+              (count.limit - count.used) / count.limit <= Self.aheadOfLimitShare,
+              coordinator.usesCloud,
+              CloudWhisperEngine.ownKey(settings: settings).key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !modelManager.isDownloading else { return }
+        modelManager.refreshDownloaded()
+        guard !ModelManagerService.models.map(\.id).contains(where: modelManager.isDownloaded) else { return }
+        let free = freeBytes()
+        let model = free >= ModelBootstrap.minFreeBytesForBest ? ModelBootstrap.bestModelId
+            : free >= ModelBootstrap.minFreeBytesForQuick ? ModelBootstrap.quickModelId : nil
+        guard let model else { return }
+        NSLog("[ModelPreparer] the plan's cloud minutes run low — fetching %@ ahead of it", model)
+        modelManager.startDownload(model)
+    }
+
+    /// TASK-26 — a download finished while the on-device engine stands in for a cloud that can't be used — its minutes ran
+    /// out: what is on disk is picked when the pick is not, so dictation has a model (Codex app review, P1 6).
+    /// True when it picked one: the selected-model observer loads it, so the download's own load stands back.
+    func downloadFinished() -> Bool {
+        let before = settings.selectedModel
+        prepareInPlaceOfCloud()
+        return settings.selectedModel != before
     }
 
     /// On the on-device engine with no speech model on disk the quick model

@@ -28,6 +28,39 @@ final class InsightContextPackTests: XCTestCase {
         XCTAssertGreaterThan(bounded.tasks.count, bounded.inferred.count)
     }
 
+    /// The budget is spent on what the prompt actually carries: headings,
+    /// indents, brackets and line breaks included. Counted on the entries
+    /// alone, 15 tasks and 2 stated facts of 220 characters rendered to 4,093.
+    func testTheRenderedBlockStaysInsideTheBudget() {
+        for (tasks, stated, inferred, screens) in [(15, 2, 0, 0), (30, 40, 40, 12), (1, 1, 1, 1), (0, 0, 0, 12)] {
+            // Real ids are ten characters: "t-1a2b3c4d".
+            func real(_ kind: String, _ count: Int, chars: Int) -> [InsightContextPack.Entry] {
+                (0..<count).map { .init(id: kind + String(format: "%08x", $0), text: String(repeating: "x", count: chars)) }
+            }
+            var pack = InsightContextPack()
+            pack.tasks = real("t-", tasks, chars: 220)
+            pack.stated = real("m-", stated, chars: 220)
+            pack.inferred = real("m-", inferred, chars: 220)
+            pack.pastScreens = real("s-", screens, chars: 200)
+            let block = pack.bounded().promptBlock()
+            XCTAssertLessThanOrEqual(block.count, InsightContextPack.maxTotalChars,
+                                     "\(tasks)/\(stated)/\(inferred)/\(screens)")
+        }
+    }
+
+    /// The budget holds in unicode scalars, not only in Swift characters: one
+    /// character with thousands of combining marks is one "character".
+    func testCombiningMarksDoNotSlipPastTheBudget() {
+        let marks = "a" + String(repeating: "\u{0301}", count: 5_000)
+        var pack = InsightContextPack()
+        pack.tasks = (0..<30).map { .init(id: String(format: "t-%08x", $0), text: InsightContextPack.clip(marks)) }
+        pack.pastScreens = (0..<12).map { .init(id: String(format: "s-%08x", $0), text: marks) }
+        XCTAssertLessThanOrEqual(pack.bounded().promptBlock().unicodeScalars.count,
+                                 InsightContextPack.maxTotalChars)
+        XCTAssertLessThanOrEqual(InsightContextPack.clip(marks).unicodeScalars.count,
+                                 InsightContextPack.maxEntryChars + 1)
+    }
+
     /// Row caps hold independently of the character budget, so a thousand
     /// one-word facts cannot get in on cheapness alone.
     func testRowCapsHoldEvenWhenEverythingIsShort() {

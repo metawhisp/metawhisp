@@ -54,6 +54,9 @@ final class ChatToolExecutor: ObservableObject {
         /// and a held `.finished` is released after the reply is saved.
         var errandID: UUID? = nil
         var requiresAccessibility = false
+        /// A form fill's result that names the errand in the user's window as the way on: that errand may follow it in
+        /// the same send, and the browser agent may not (`ChatService.admitErrand`).
+        var allowsNativeCorrection = false
     }
 
     // MARK: - Rate limit (ITER-016 v2)
@@ -619,7 +622,7 @@ final class ChatToolExecutor: ObservableObject {
         // still searchable and still fed into model prompts: off meant "stop
         // capturing", not "stop using what was captured", and nothing told the
         // user about the difference.
-        guard AppSettings.shared.screenContextEnabled else {
+        guard AppSettings.shared.screenContextOn else {
             return ExecResult(ok: false,
                               summary: "Screen history is unavailable — Screen Context is turned off.",
                               auditId: nil)
@@ -705,7 +708,7 @@ final class ChatToolExecutor: ObservableObject {
             "count": activities.count + screenTexts.count,
             "window_days": days,
             "coverage": ScreenCoverage.honestyLine(
-                coverage, captureEnabled: AppSettings.shared.screenContextEnabled),
+                coverage, captureEnabled: AppSettings.shared.screenContextOn),
             "observed_fraction": Int((coverage.observedFraction * 100).rounded()),
         ]), auditId: nil)
     }
@@ -1281,6 +1284,8 @@ final class ChatToolExecutor: ObservableObject {
 
     /// Whether an errand can run; the service by default, a stand-in in tests.
     var canRunErrands: () -> Bool = { AgentService.shared.canRunErrands }
+    /// Whether errands think on the user's own key now (TASK-38): the form fill does not yet.
+    var onOwnKey: () -> Bool = { if case .ownKey = AgentRoute.current() { true } else { false } }
 
     /// The user's last active app; tests supply process IDs without touching another app.
     var hereApp: () -> pid_t? = { UserWindow.shared.pid }
@@ -1312,13 +1317,26 @@ final class ChatToolExecutor: ObservableObject {
     /// `doHere`: what came of it, as MetaChat's model reads it. The names are
     /// the page's words: written so they are never a call (Codex review round
     /// 1, P1-1).
-    func doHere(goal: String, pid: pid_t?, facts: @escaping @MainActor ([String]) async -> FormFacts) async -> ExecResult {
+    func doHere(goal: String, pid: pid_t?, hereTarget: WindowTarget? = nil,
+                facts: @escaping @MainActor ([String]) async -> FormFacts) async -> ExecResult {
         guard canRunErrands() else {
             return ExecResult(ok: false, summary: "not started: the browser agent is not available yet", auditId: nil)
+        }
+        guard !onOwnKey() else {
+            return ExecResult(ok: false, summary: "not started: on the user's own key the form fill is not available; "
+                              + "use runErrand with place here to fill the fields", auditId: nil,
+                              allowsNativeCorrection: true)
         }
         let result = await runHere(goal, pid, facts)
         NSLog("[ChatTools] doHere → filled=%d unknown=%d pick=%d", result.filled.count, result.unknown.count,
               result.pick.count)
+        if let window = result.windowWithoutWebForm, let hereTarget, hereTarget.pid == pid,
+           hereTarget.window == window, let document = hereTarget.document, !WindowReader.isWebAddress(document) {
+            let guidance = "No web form was found in the original window. Nothing was typed. "
+                + "For a requested Mac app action, use runErrand with place here and the user's original request. "
+                + "For a form request, report that there is no form."
+            return ExecResult(ok: false, summary: guidance, auditId: nil, allowsNativeCorrection: true)
+        }
         return ExecResult(ok: true, summary: Self.neutralizingToolTags(result.json), auditId: nil)
     }
 

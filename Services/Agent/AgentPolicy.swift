@@ -20,6 +20,10 @@ enum AgentPolicy {
     /// The `irreversible` noul counts as yes from here, so anything short of
     /// clearly safe goes to the user.
     static let irreversibleFrom = 0.20
+    /// A quit or a close the user's words asked for is vetoed from here (TASK-3.3): the item an app put on that key
+    /// is more likely a commit of another kind — a delete, a send — than not. Lower, and a plain Quit rated short
+    /// of clearly safe would be refused to the user who asked for it.
+    static let otherCommitFrom = 0.50
     /// The `goal_met` noul counts as yes from here.
     static let goalMetFrom = 0.80
     /// jkudish/jev-browser (ITER-076 1.3, B): `stuck` above this stops the

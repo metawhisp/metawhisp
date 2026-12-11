@@ -17,7 +17,7 @@ enum CloudTranscriptionProvider: String, CaseIterable, Identifiable {
     var subtitle: String {
         switch self {
         case .groq: "Whisper large-v3-turbo · free tier · fastest"
-        case .openai: "Whisper-1 · $0.006/min · reliable"
+        case .openai: "GPT Transcribe · $0.0045/min · reliable"
         }
     }
 
@@ -31,9 +31,86 @@ enum CloudTranscriptionProvider: String, CaseIterable, Identifiable {
     var model: String {
         switch self {
         case .groq: "whisper-large-v3-turbo"
-        case .openai: "whisper-1"
+        // TASK-54 — OpenAI shuts whisper-1 down on 2027-02-26; gpt-transcribe is its file-upload replacement.
+        case .openai: "gpt-transcribe"
         }
     }
+
+    /// Whether this provider's answer times each phrase. gpt-transcribe answers `json` only (`verbose_json` → HTTP 400,
+    /// checked live 2026-12-10), so its answer is the text without times; a meeting then sends its turns one by one.
+    var answersWithPhraseTimes: Bool {
+        switch self {
+        case .groq: true
+        case .openai: false
+        }
+    }
+
+    /// The fields of a transcription request on the user's own key, in order, the audio file aside.
+    ///
+    /// gpt-transcribe takes the language as `languages[]` (never together with `language`: HTTP 400) and guide words as
+    /// `keywords[]`; one keyword holding `<`, `>`, a carriage return or a line feed makes OpenAI refuse the whole
+    /// request, so such a word is left out. Groq's request is Whisper's, as before.
+    func formFields(language: String?, promptWords: [String]) -> [CloudFormField] {
+        let lang = (language == nil || language == "auto") ? nil : language
+        var fields = [CloudFormField(name: "model", value: model)]
+        switch self {
+        case .groq:
+            if let lang { fields.append(CloudFormField(name: "language", value: lang)) }
+            if !promptWords.isEmpty { fields.append(CloudFormField(name: "prompt", value: promptWords.joined(separator: ", "))) }
+            fields.append(CloudFormField(name: "response_format", value: "verbose_json"))
+        case .openai:
+            if let lang { fields.append(CloudFormField(name: "languages[]", value: lang)) }
+            // Unicode scalars, not Characters: a combining mark after `<` makes one Character that is not `<`, and the
+            // API still receives the `<`.
+            let refused: Set<Unicode.Scalar> = ["<", ">", "\r", "\n"]
+            for word in promptWords where !word.unicodeScalars.contains(where: refused.contains) {
+                fields.append(CloudFormField(name: "keywords[]", value: word))
+            }
+            fields.append(CloudFormField(name: "response_format", value: "json"))
+        }
+        return fields
+    }
+
+    /// What a transcription answer on the user's own key says.
+    struct Answer {
+        let text: String
+        let language: String?
+        let segments: [TranscriptionResult.Segment]
+    }
+
+    /// Reads Whisper's `verbose_json` (text, language, timed segments) and gpt-transcribe's `json` (text, detected
+    /// `languages`; an empty list means no reliable detection, so the requested language stands).
+    static func readAnswer(_ data: Data, requestedLanguage: String?) throws -> Answer {
+        let response = try JSONDecoder().decode(WhisperResponse.self, from: data)
+        let segments = (response.segments ?? []).map {
+            TranscriptionResult.Segment(text: $0.text, start: $0.start, end: $0.end,
+                                        avgLogprob: $0.avgLogprob,
+                                        compressionRatio: $0.compressionRatio,
+                                        noSpeechProb: $0.noSpeechProb)
+        }
+        return Answer(text: response.text.trimmingCharacters(in: .whitespacesAndNewlines),
+                      language: response.language ?? response.languages?.first?.code ?? requestedLanguage,
+                      segments: segments)
+    }
+}
+
+/// Where a cloud transcription goes (TASK-54: the cut of a meeting follows the same decision as the request).
+enum CloudRoute: Equatable {
+    case proxy(licenseKey: String)
+    case ownKey(provider: CloudTranscriptionProvider, key: String)
+    /// No plan covers it and no key of the user's own: the request fails, so nothing about the cut changes.
+    case noKey
+
+    var answersWithPhraseTimes: Bool {
+        if case .ownKey(let provider, _) = self { return provider.answersWithPhraseTimes }
+        return true
+    }
+}
+
+/// One text field of a multipart transcription request.
+struct CloudFormField: Equatable {
+    let name: String
+    let value: String
 }
 
 /// Cloud-based Whisper transcription engine using OpenAI-compatible audio API.
@@ -67,24 +144,61 @@ final class CloudWhisperEngine: TranscriptionEngine, @unchecked Sendable {
         proxyAvailable || !ownKey(settings: settings).key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    func transcribe(audioSamples: [Float], language: String?, promptWords: [String], countUsage: Bool) async throws -> TranscriptionResult {
-        let settings = await MainActor.run { AppSettings.shared }
-        let isPro = await MainActor.run { LicenseService.shared.isPro }
-        let licenseKey = await MainActor.run { LicenseService.shared.licenseKey }
+    /// TASK-26 — whether the Pro proxy takes this audio on the account's plan: a dictation (metered) on any paid plan;
+    /// a meeting's audio (`countUsage` false) only with every paid feature — Transcription ($5) is dictation only, and
+    /// the server refuses its meeting audio.
+    nonisolated static func proxyAllowed(plan: LicensePlan, countUsage: Bool) -> Bool {
+        countUsage ? plan.cloudDictation : plan.fullAccess
+    }
 
-        // Pro users → server proxy (no API key needed)
-        if isPro, let key = licenseKey {
-            return try await transcribeViaProxy(audioSamples: audioSamples, language: language, promptWords: promptWords, licenseKey: key, countUsage: countUsage)
+    /// TASK-26 — the server's "this period's cloud dictation is used up" (429 `dictation_limit`), with the paid period's
+    /// end; nil for any other answer.
+    nonisolated static func dictationLimitReset(status: Int, data: Data) -> Date? {
+        guard status == 429, let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              obj["code"] as? String == "dictation_limit", let ms = obj["reset_at_ms"] as? Double else { return nil }
+        return Date(timeIntervalSince1970: ms / 1000)
+    }
+
+    /// Why a meeting's audio is not transcribed in the cloud on the $5 plan: the recording is kept.
+    static let meetingNeedsFull = "Meeting transcripts in the cloud are part of the \(PlanFacts.full.price) plan. The recording is kept."
+
+    /// Where audio with this `countUsage` goes: a paid plan that covers it → the server proxy (no API key needed), a
+    /// dictation not while the plan's cloud dictation is used up for the period (CloudDictationPause); otherwise the
+    /// user's own key; without one, nowhere.
+    nonisolated static func route(plan: LicensePlan, licenseKey: String?, paused: Bool, countUsage: Bool,
+                                  ownKey: (provider: CloudTranscriptionProvider, key: String)) -> CloudRoute {
+        if !(countUsage && paused), proxyAllowed(plan: plan, countUsage: countUsage), let licenseKey {
+            return .proxy(licenseKey: licenseKey)
         }
+        guard !ownKey.key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .noKey }
+        return .ownKey(provider: ownKey.provider, key: ownKey.key)
+    }
 
-        // Free users → direct API call with own key
-        let (provider, apiKey) = await MainActor.run { Self.ownKey(settings: settings) }
+    /// The way this Mac's account and settings send audio now.
+    private func currentRoute(countUsage: Bool) async -> (route: CloudRoute, plan: LicensePlan) {
+        let settings = await MainActor.run { AppSettings.shared }
+        let plan = await MainActor.run { LicenseService.shared.licensePlan }
+        let licenseKey = await MainActor.run { LicenseService.shared.licenseKey }
+        let paused = CloudDictationPause.pausedUntil(account: licenseKey) != nil
+        let own = await MainActor.run { Self.ownKey(settings: settings) }
+        return (Self.route(plan: plan, licenseKey: licenseKey, paused: paused, countUsage: countUsage, ownKey: own), plan)
+    }
 
-        guard !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+    func answersWithPhraseTimes(countUsage: Bool) async -> Bool {
+        await currentRoute(countUsage: countUsage).route.answersWithPhraseTimes
+    }
+
+    func transcribe(audioSamples: [Float], language: String?, promptWords: [String], countUsage: Bool) async throws -> TranscriptionResult {
+        let (route, plan) = await currentRoute(countUsage: countUsage)
+        switch route {
+        case .proxy(let licenseKey):
+            return try await transcribeViaProxy(audioSamples: audioSamples, language: language, promptWords: promptWords, licenseKey: licenseKey, countUsage: countUsage)
+        case .ownKey(let provider, let apiKey):
+            return try await transcribeDirect(audioSamples: audioSamples, language: language, promptWords: promptWords, provider: provider, apiKey: apiKey)
+        case .noKey:
+            if !countUsage && plan.cloudDictation { throw TranscriptionError.transcriptionFailed(Self.meetingNeedsFull) }
             throw TranscriptionError.noAPIKey
         }
-
-        return try await transcribeDirect(audioSamples: audioSamples, language: language, promptWords: promptWords, provider: provider, apiKey: apiKey)
     }
 
     /// Build the Pro-proxy transcribe URL. Pure + static so the query contract
@@ -93,12 +207,22 @@ final class CloudWhisperEngine: TranscriptionEngine, @unchecked Sendable {
     /// so a crafted prompt/language value can NOT inject `&count_usage=false`
     /// and turn a metered request unmetered (Codex review). `count_usage` is
     /// emitted ONLY when false — absence means "bill it", matching the worker.
-    static func proxyTranscribeURLString(language: String?, promptWords: [String], countUsage: Bool) -> String {
+    /// TASK-26 — a meeting's audio (`countUsage` false) names its meeting and span (`MeetingSpan`), so the server counts
+    /// the meeting by its length once; a dictation never names one.
+    /// The span is the calling task's own (`MeetingSpan.current`) unless one is handed in.
+    static func proxyTranscribeURLString(language: String?, promptWords: [String], countUsage: Bool,
+                                         span: MeetingSpan? = MeetingSpan.current) -> String {
         var comps = URLComponents(string: "https://api.metawhisp.com/api/pro/transcribe")!
         var items: [URLQueryItem] = []
         if let lang = language, lang != "auto" { items.append(URLQueryItem(name: "language", value: lang)) }
         if !promptWords.isEmpty { items.append(URLQueryItem(name: "prompt", value: promptWords.joined(separator: ", "))) }
         if !countUsage { items.append(URLQueryItem(name: "count_usage", value: "false")) }
+        if !countUsage, let span {
+            func seconds(_ value: Double) -> String { String(format: "%.3f", value).replacingOccurrences(of: #"\.?0+$"#, with: "", options: .regularExpression) }
+            items.append(URLQueryItem(name: "meeting_id", value: span.meeting.uuidString.lowercased()))
+            items.append(URLQueryItem(name: "start", value: seconds(span.start)))
+            items.append(URLQueryItem(name: "end", value: seconds(span.end)))
+        }
         comps.queryItems = items.isEmpty ? nil : items
         return comps.string ?? "https://api.metawhisp.com/api/pro/transcribe"
     }
@@ -188,8 +312,11 @@ final class CloudWhisperEngine: TranscriptionEngine, @unchecked Sendable {
         let processingTime = CFAbsoluteTimeGetCurrent() - startTime
 
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
-            let body = String(data: data, encoding: .utf8) ?? ""
             NSLog("[CloudWhisper] PRO ❌ HTTP %d — %@", http.statusCode, LLMRequestBody.proxyReason(data))
+            if let resetAt = Self.dictationLimitReset(status: http.statusCode, data: data) {
+                throw CloudDictationPause.limitReached(until: resetAt, account: licenseKey)
+            }
+            if let refusal = LLMRequestBody.planRefusal(status: http.statusCode, data: data) { throw TranscriptionError.planRefused(refusal) }
             if let err = try? JSONDecoder().decode(ProErrorResponse.self, from: data) {
                 throw TranscriptionError.transcriptionFailed(err.error)
             }
@@ -197,6 +324,8 @@ final class CloudWhisperEngine: TranscriptionEngine, @unchecked Sendable {
         }
 
         let result = try JSONDecoder().decode(ProTranscribeResponse.self, from: data)
+        // TASK-26 — the counts move as dictation runs: a model is fetched before they run out.
+        if countUsage { Task { @MainActor in await LicenseService.shared.refreshUsageIfStale() } }
         NSLog("[CloudWhisper] PRO ✅ %d chars in %.1fs", result.text.count, processingTime)
 
         let segments = (result.segments ?? []).map {
@@ -235,22 +364,9 @@ final class CloudWhisperEngine: TranscriptionEngine, @unchecked Sendable {
 
         var body = Data()
 
-        // model field
-        body.appendFormField(named: "model", value: provider.model, boundary: boundary)
-
-        // language field (optional)
-        let lang = (language == nil || language == "auto") ? nil : language
-        if let lang {
-            body.appendFormField(named: "language", value: lang, boundary: boundary)
+        for field in provider.formFields(language: language, promptWords: promptWords) {
+            body.appendFormField(named: field.name, value: field.value, boundary: boundary)
         }
-
-        // prompt field (optional)
-        if !promptWords.isEmpty {
-            body.appendFormField(named: "prompt", value: promptWords.joined(separator: ", "), boundary: boundary)
-        }
-
-        // response_format
-        body.appendFormField(named: "response_format", value: "verbose_json", boundary: boundary)
 
         // file field
         body.appendFileField(named: "file", filename: "audio.wav", mimeType: "audio/wav", data: wavData, boundary: boundary)
@@ -276,26 +392,17 @@ final class CloudWhisperEngine: TranscriptionEngine, @unchecked Sendable {
             }
         }
 
-        // Parse response
-        let response = try JSONDecoder().decode(WhisperResponse.self, from: data)
-        let text = response.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let answer = try CloudTranscriptionProvider.readAnswer(data, requestedLanguage: language)
 
         NSLog("[CloudWhisper] ✅ %@ returned %d chars in %.1fs (audio: %.1fs)",
-              provider.displayName, text.count, processingTime, audioDuration)
-
-        let segments = (response.segments ?? []).map {
-            TranscriptionResult.Segment(text: $0.text, start: $0.start, end: $0.end,
-                                        avgLogprob: $0.avgLogprob,
-                                        compressionRatio: $0.compressionRatio,
-                                        noSpeechProb: $0.noSpeechProb)
-        }
+              provider.displayName, answer.text.count, processingTime, audioDuration)
 
         return TranscriptionResult(
-            text: text,
-            language: response.language ?? language,
+            text: answer.text,
+            language: answer.language,
             duration: audioDuration,
             processingTime: processingTime,
-            segments: segments
+            segments: answer.segments
         )
     }
 }
@@ -306,6 +413,10 @@ private struct WhisperResponse: Decodable {
     let text: String
     let language: String?
     let segments: [WhisperSegment]?
+    /// gpt-transcribe's detected languages (TASK-54); absent in Whisper's answer.
+    let languages: [DetectedLanguage]?
+
+    struct DetectedLanguage: Decodable { let code: String }
 
     // B2: `verbose_json` carries per-segment confidence metrics. Optional because
     // not every provider/format guarantees them — absent → the gate keeps the

@@ -19,18 +19,20 @@ enum SignInBannerDecision {
     /// `unsavedStatus` is set when the keychain refused to save the sign-in:
     /// it works for this session only, and the banner says so instead of
     /// "Pro activated" (ITER-075 step 0, US-0.4).
-    static func resolve(isPro: Bool, lastError: String?, email: String?, unsavedStatus: OSStatus? = nil) -> Banner? {
+    /// `hasCloudDictation` (TASK-26): the $5 plan, paid but without every Pro feature — never "no active subscription".
+    static func resolve(isPro: Bool, hasCloudDictation: Bool = false, lastError: String?, email: String?,
+                        unsavedStatus: OSStatus? = nil) -> Banner? {
+        let name = isPro ? "Pro" : hasCloudDictation ? PlanFacts.transcription.name : nil
         if let unsavedStatus {
-            return isPro
-                ? Banner(title: "Pro on for this session only",
-                         body: LicenseRestore.writeProblemMessage(status: unsavedStatus))
-                : Banner(title: "Sign-in not saved",
-                         body: LicenseRestore.signInNotSavedMessage(status: unsavedStatus))
+            return name.map { Banner(title: "\($0) on for this session only",
+                                     body: LicenseRestore.writeProblemMessage(status: unsavedStatus)) }
+                ?? Banner(title: "Sign-in not saved",
+                          body: LicenseRestore.signInNotSavedMessage(status: unsavedStatus))
         }
-        if isPro {
+        if let name {
             return Banner(
-                title: "Pro activated",
-                body: email.map { "Signed in as \($0)" } ?? "Your Pro subscription is now active."
+                title: "\(name) activated",
+                body: email.map { "Signed in as \($0)" } ?? "Your \(name) subscription is now active."
             )
         }
         if let error = lastError, !error.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

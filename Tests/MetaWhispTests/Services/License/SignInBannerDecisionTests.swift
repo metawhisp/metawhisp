@@ -59,4 +59,10 @@ final class SignInBannerDecisionTests: XCTestCase {
         XCTAssertEqual(b?.title, "Sign-in not saved")
         XCTAssertEqual(b?.body, LicenseRestore.signInNotSavedMessage(status: -25293))
     }
+
+    /// Codex app review 1, P2 9 — the $5 plan is a paid one: its sign-in never says "no active subscription".
+    func testTheFiveDollarPlanSaysItIsOn() {
+        XCTAssertEqual(SignInBannerDecision.resolve(isPro: false, hasCloudDictation: true, lastError: nil, email: "a@example.com"),
+                       .init(title: "Cloud dictation activated", body: "Signed in as a@example.com"))
+    }
 }

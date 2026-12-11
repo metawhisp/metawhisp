@@ -66,33 +66,53 @@ enum WindowMenu {
         let branch: AXUIElement?
     }
 
-    private enum MenuState { case closed, opened, unknown }
+    enum MenuState { case closed, opened, unknown }
     enum ShortcutRead { case unbound, bound(WindowMenuShortcut), unreadable }
 
     /// Whether the item, its key equivalent read live, may be chosen: never one bound to a key the chord rail
     /// refuses (whatever the risk model said), never one whose binding cannot be read, and — when the errand asked
     /// for a shortcut — only the item that shortcut still binds to.
-    static func mayChoose(_ read: ShortcutRead, requiredShortcut key: WindowKeyStroke?) -> Bool {
+    static func mayChoose(_ read: ShortcutRead, requiredShortcut key: WindowKeyStroke?,
+                          allowing commits: Set<WindowCommit> = []) -> Bool {
         switch read {
         case .unreadable: return false
         case .unbound: return key == nil
         case .bound(let binding):
-            guard !WindowKeyRails.blocksMenuItem(binding) else { return false }
+            guard !WindowKeyRails.blocksMenuItem(binding, allowing: commits) else { return false }
             guard let key else { return true }
-            return WindowKeyRails.permitsMenuShortcut(key) && binding.matches(key)
+            return WindowKeyRails.permitsMenuShortcut(key, allowing: commits) && binding.matches(key)
         }
     }
+
+    /// What an item on a key the user keeps is refused as (live J12 rerun, 2026-12-09: a Save told as "the menu path
+    /// changed" was tried three times more).
+    static let leftToUser = "that menu item is left to the user."
+
+    /// Why the rail refuses an item, read live: on a key the user keeps it is the user's; unreadable, or no longer on
+    /// the asked key, the path changed. Nil: it may be chosen.
+    static func refusal(_ read: ShortcutRead, requiredShortcut key: WindowKeyStroke?,
+                        allowing commits: Set<WindowCommit> = []) -> String? {
+        guard !mayChoose(read, requiredShortcut: key, allowing: commits) else { return nil }
+        if case .bound(let binding) = read, WindowKeyRails.blocksMenuItem(binding, allowing: commits) { return leftToUser }
+        return pathChanged
+    }
+
+    static let pathChanged = "the menu path changed before it could be used."
 
     static func canAct(ownsFocus: () -> Bool, ownsApp: () -> Bool, withinBudget: () -> Bool) -> Bool {
         withinBudget() && ownsFocus() && ownsApp() && withinBudget()
     }
 
-    static func shortcutPath(_ key: WindowKeyStroke, pid: pid_t, ownsApp: () -> Bool) -> WindowMenuPath? {
+    static func shortcutPath(_ key: WindowKeyStroke, pid: pid_t, allowing commits: Set<WindowCommit> = [],
+                             ownsApp: () -> Bool) -> WindowMenuPath? {
         let deadline = ContinuousClock.now + .seconds(1)
         let app = AXUIElementCreateApplication(pid)
-        guard WindowKeyRails.permitsMenuShortcut(key), let bar = menuBar(of: app, pid: pid) else { return nil }
+        guard WindowKeyRails.permitsMenuShortcut(key, allowing: commits), let bar = menuBar(of: app, pid: pid) else { return nil }
         var found: WindowMenuPath?
         var remaining = 200
+        // Why the scan found no item, for the log: a kind, never a title.
+        var why = "no item on the chord"
+        let began = ContinuousClock.now
 
         func visit(_ parent: AXUIElement, titles: [String]) -> Bool {
             guard titles.count < 5, let items = children(of: parent), items.count <= 160 else { return false }
@@ -102,26 +122,39 @@ enum WindowMenu {
             for item in items {
                 guard remaining > 0, !Task.isCancelled, ContinuousClock.now < deadline, ownsApp(),
                       AXUIElementSetMessagingTimeout(item, WindowReader.keyMessagingTimeout) == .success,
-                      let role = WindowReader.string(item, kAXRoleAttribute) else { return false }
+                      let role = WindowReader.string(item, kAXRoleAttribute) else {
+                    why = remaining <= 0 ? "more than 200 items" : ContinuousClock.now >= deadline ? "out of time"
+                        : Task.isCancelled ? "stopped" : !ownsApp() ? "the app changed" : "an item could not be read"
+                    return false
+                }
                 remaining -= 1
                 guard role == expectedRole else { continue }
                 if skipSystemMenu { skipSystemMenu = false; continue }
                 guard WindowReader.safeComputerElement(item, ownedBy: pid), let branches = submenu(of: item, pid: pid) else {
+                    why = "an item is protected or its submenu could not be read"
                     return false
                 }
                 if let branch = branches.first {
-                    guard branches.count == 1, let title = WindowReader.string(item, kAXTitleAttribute),
-                          visit(branch, titles: titles + [WindowReader.menuTitle(title)]) else { return false }
+                    guard branches.count == 1, let title = WindowReader.string(item, kAXTitleAttribute) else {
+                        why = "a submenu's item has no title or two menus"
+                        return false
+                    }
+                    guard visit(branch, titles: titles + [WindowReader.menuTitle(title)]) else { return false }
                 } else if !topLevel {
                     switch shortcut(of: item) {
                     case .unbound: continue
-                    case .unreadable: return false
+                    case .unreadable:
+                        why = "an item's key could not be read"
+                        return false
                     case .bound(let binding):
                         guard binding.matches(key) else { continue }
                         guard found == nil, let title = WindowReader.string(item, kAXTitleAttribute),
                               !(titles + [title]).contains(where: { $0.contains(">") }),
                               let path = WindowMenuPath((titles + [WindowReader.menuTitle(title)]).joined(separator: " > "),
-                                                        requiredShortcut: key) else { return false }
+                                                        requiredShortcut: key) else {
+                            why = found == nil ? "the item's title could not be used" : "two items on the chord"
+                            return false
+                        }
                         found = path
                     }
                 }
@@ -129,13 +162,21 @@ enum WindowMenu {
             return true
         }
 
-        guard visit(bar, titles: []), !Task.isCancelled, ContinuousClock.now < deadline, ownsApp() else { return nil }
-        return found
+        let whole = visit(bar, titles: [])
+        if whole, found != nil, !Task.isCancelled, ContinuousClock.now < deadline, ownsApp() { return found }
+        if whole, found != nil { why = ContinuousClock.now >= deadline ? "out of time" : "the app changed" }
+        NSLog("[WindowMenu] no menu item for the shortcut: %@ (%d items read, %d ms)", why, 200 - remaining,
+              Int((ContinuousClock.now - began) / .milliseconds(1)))
+        return nil
     }
 
-    static func choose(_ path: WindowMenuPath, pid: pid_t, ownsApp: () -> Bool,
-                       ownsFocus: (Bool) -> Bool) async -> PressOutcome {
-        let deadline = ContinuousClock.now + .seconds(1)
+    /// How long an opened menu is watched to say it is open. The 50 ms this waited before confirmed no menu of a live
+    /// app (replay of 2026-12-03: every menu act in Calculator ended "the opened submenu could not be confirmed").
+    static let openWait: Duration = .milliseconds(800)
+
+    static func choose(_ path: WindowMenuPath, pid: pid_t, allowing commits: Set<WindowCommit> = [], ownsApp: () -> Bool,
+                       beforePress: () -> Void = {}, ownsFocus: (Bool) -> Bool) async -> PressOutcome {
+        let deadline = ContinuousClock.now + .seconds(4)
         let app = AXUIElementCreateApplication(pid)
         guard let bar = menuBar(of: app, pid: pid) else { return .notPressed("the app's menu bar could not be read.") }
 
@@ -163,6 +204,12 @@ enum WindowMenu {
             }
             choices.append(Choice(parent: parent, element: item, title: title, topLevel: depth == 0, branch: submenu.first))
             if depth == path.titles.count - 1 {
+                if submenu.isEmpty, ready(), refusal(shortcut(of: item), requiredShortcut: path.requiredShortcut,
+                                                     allowing: commits) == leftToUser {
+                    return .notPressed(leftToUser)
+                }
+                // Before the last checks, so whatever the caller reads here is followed by them and then the press.
+                beforePress()
                 guard submenu.isEmpty, supports(kAXPressAction, on: item),
                       let currentBar = WindowReader.element(app, kAXMenuBarAttribute), CFEqual(currentBar, bar),
                       choices.allSatisfy({ choice in
@@ -173,8 +220,20 @@ enum WindowMenu {
                               return branches.count == 1 && CFEqual(branches[0], branch)
                                   && state(of: current, menu: branch) == .opened
                           }
-                          return branches.isEmpty && mayChoose(shortcut(of: current), requiredShortcut: path.requiredShortcut)
-                      }), ready() else { return .notPressed("the menu path changed before it could be used.") }
+                          return branches.isEmpty && mayChoose(shortcut(of: current), requiredShortcut: path.requiredShortcut,
+                                                               allowing: commits)
+                      }), ready() else {
+                    // Why, for the log: which of the last checks did not hold, never a title.
+                    let binding: String = switch shortcut(of: item) {
+                    case .unbound: "unbound"
+                    case .unreadable: "unreadable"
+                    case .bound(let bound): mayChoose(.bound(bound), requiredShortcut: path.requiredShortcut, allowing: commits)
+                        ? "allowed" : "refused"
+                    }
+                    NSLog("[WindowMenu] the menu item was not pressed: leaf=%d press=%d key=%@ levels=%d ready=%d", submenu.isEmpty ? 1 : 0,
+                          supports(kAXPressAction, on: item) ? 1 : 0, binding, choices.count, ready() ? 1 : 0)
+                    return .notPressed(pathChanged)
+                }
                 switch AXUIElementPerformAction(item, kAXPressAction as CFString) {
                 case .success:
                     choseItem = true
@@ -195,10 +254,15 @@ enum WindowMenu {
             guard AXUIElementPerformAction(item, opener as CFString) == .success else {
                 return .notPressed("the submenu did not open.")
             }
-            for _ in 0..<2 where ready() && state(of: item, menu: branch) != .opened {
+            let asked = ContinuousClock.now
+            while ready(), state(of: item, menu: branch) != .opened, ContinuousClock.now < asked + openWait {
                 try? await Task.sleep(for: .milliseconds(25))
             }
             guard ready(), state(of: item, menu: branch) == .opened else {
+                // Why, for the log: what the item and its menu say, never a title.
+                NSLog("[WindowMenu] the opened menu was not confirmed at depth %d after %d ms: %@ focus=%d app=%d", depth,
+                      Int((ContinuousClock.now - asked) / .milliseconds(1)), probe(item, menu: branch),
+                      ownsFocus(true) ? 1 : 0, ownsApp() ? 1 : 0)
                 return .notPressed("the opened submenu could not be confirmed.")
             }
             parent = branch
@@ -242,13 +306,32 @@ enum WindowMenu {
         return .bound(WindowMenuShortcut(character: character, virtualKey: virtualKey, modifiers: modifiers))
     }
 
+    /// What an item and its menu say of being open, for the log.
+    private static func probe(_ item: AXUIElement, menu: AXUIElement) -> String {
+        func flag(_ attribute: String) -> String {
+            (WindowReader.attribute(item, attribute) as? NSNumber).map { $0.boolValue ? "1" : "0" } ?? "none"
+        }
+        let visible = (WindowReader.attribute(menu, kAXVisibleChildrenAttribute) as? [AXUIElement])?.count
+        return "expanded=\(flag(kAXExpandedAttribute)) selected=\(flag(kAXSelectedAttribute)) "
+            + "visible=\(visible.map(String.init) ?? "none") children=\(children(of: menu).map { String($0.count) } ?? "none")"
+    }
+
     private static func state(of item: AXUIElement, menu: AXUIElement) -> MenuState {
-        let expanded = (WindowReader.attribute(item, kAXExpandedAttribute) as? NSNumber)?.boolValue
-        let visible = WindowReader.attribute(menu, kAXVisibleChildrenAttribute) as? [AXUIElement]
+        state(expanded: (WindowReader.attribute(item, kAXExpandedAttribute) as? NSNumber)?.boolValue,
+              selected: (WindowReader.attribute(item, kAXSelectedAttribute) as? NSNumber)?.boolValue,
+              visible: (WindowReader.attribute(menu, kAXVisibleChildrenAttribute) as? [AXUIElement])?.count,
+              children: children(of: menu)?.count)
+    }
+
+    /// Whether a menu is open, from what its item and it say: the item expanded, or its items visible while the item
+    /// is selected or says nothing of being expanded. On macOS 26.5 an opened menu's item keeps `expanded` false and
+    /// is selected (measured on a signed build, 2026-12-03: expanded=0 selected=1 visible=9): by `expanded` alone no
+    /// menu of a live app was ever seen open.
+    static func state(expanded: Bool?, selected: Bool?, visible: Int?, children: Int?) -> MenuState {
         if expanded == true { return .opened }
-        if let visible, !visible.isEmpty { return expanded == false ? .unknown : .opened }
+        if let visible, visible > 0 { return expanded == false && selected != true ? .unknown : .opened }
         if expanded == false { return .closed }
-        if visible?.isEmpty == true, let all = children(of: menu), !all.isEmpty { return .closed }
+        if visible == 0, let children, children > 0 { return .closed }
         return .unknown
     }
 

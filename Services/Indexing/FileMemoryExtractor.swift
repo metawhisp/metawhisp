@@ -57,6 +57,13 @@ final class FileMemoryExtractor: ObservableObject {
         let existingContents = fetchRecentMemoryContents(in: ctx, limit: 150)
         NSLog("[FileMemoryExtractor] pass start: %d pending files (cap %d/run), %d existing memories in dedup prompt", candidates.count, maxFilesPerRun, existingContents.count)
 
+        // TASK-30 — the route is chosen once for the pass.
+        let route = TextRoute.current()
+        guard route != .none else {
+            NSLog("[FileMemoryExtractor] No model to send files to")
+            return
+        }
+
         var totalAdded = 0
         var totalProcessed = 0
         for file in candidates {
@@ -74,24 +81,17 @@ final class FileMemoryExtractor: ObservableObject {
             let prompt = buildPrompt(filename: file.filename, folder: file.folder, content: content, existing: existingContents)
             do {
                 let response: String
-                // ITER-051 F1.3 — local model first (free + private), same priority
-                // order as MemoryExtractor. Falls to cloud paths when not loaded.
-                if LocalLLMService.shared.isReady {
+                switch route {
+                case .local:
                     response = try await LocalLLMService.shared.completeBlocking(
                         system: Self.systemPrompt, user: prompt,
                         maxUserChars: 6000, maxTokens: 384)
-                } else if LicenseService.shared.isPro, let licenseKey = LicenseService.shared.licenseKey {
+                case .pro(let licenseKey):
                     response = try await callProProxy(system: Self.systemPrompt, user: prompt, licenseKey: licenseKey)
-                } else {
-                    let apiKey = settings.activeAPIKey
-                    guard !apiKey.isEmpty else { break }
-                    let provider = LLMProvider(rawValue: settings.llmProvider) ?? .openai
-                    response = try await llm.complete(
-                        system: Self.systemPrompt,
-                        user: prompt,
-                        apiKey: apiKey,
-                        provider: provider
-                    )
+                case .ownKey(let setup):
+                    response = try await llm.complete(system: Self.systemPrompt, user: prompt, setup: setup)
+                case .none:
+                    throw ProcessingError.noAPIKey
                 }
 
                 // F1.7 contract — garbage output must NOT stamp the file
@@ -283,7 +283,6 @@ final class FileMemoryExtractor: ObservableObject {
         // ITER-051 F1.3 — the local model is a first-class access path, same
         // as MemoryExtractor/TaskExtractor (the Memories screen already told
         // local-only users these readers work).
-        !settings.activeAPIKey.isEmpty || LicenseService.shared.isPro
-            || LocalLLMService.shared.isReady
+        TextRoute.current() != .none
     }
 }

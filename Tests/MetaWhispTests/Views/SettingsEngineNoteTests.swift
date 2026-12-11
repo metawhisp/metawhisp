@@ -7,10 +7,13 @@ import XCTest
 @MainActor
 final class SettingsEngineNoteTests: XCTestCase {
     private var saved: (engine: String, provider: String, groq: String, openai: String) = ("", "", "", "")
+    private var savedPause: CloudDictationPause.Mark?
 
     override func setUp() {
         let settings = AppSettings.shared
         saved = (settings.transcriptionEngine, settings.cloudTranscriptionProvider, settings.groqKey, settings.openaiKey)
+        savedPause = CloudDictationPause.mark
+        CloudDictationPause.mark = nil
         settings.cloudTranscriptionProvider = "groq"
         settings.groqKey = ""
         settings.openaiKey = ""
@@ -22,22 +25,39 @@ final class SettingsEngineNoteTests: XCTestCase {
         settings.cloudTranscriptionProvider = saved.provider
         settings.groqKey = saved.groq
         settings.openaiKey = saved.openai
+        CloudDictationPause.mark = savedPause
     }
 
     private func coordinator(pro: Bool) -> TranscriptionCoordinator {
         TranscriptionCoordinator(recorder: FakeMicrophone(), whisperEngine: nil, textInserter: TextInsertionService(),
                                  soundService: SoundService(enabled: { false }), settings: AppSettings.shared,
                                  voiceQuestions: VoiceQuestionState(), cloudEngine: HeldEngine(answersAtOnce: true),
-                                 openMicrophoneSettings: {}, proxyAvailable: { pro })
+                                 openMicrophoneSettings: {}, proxyAvailable: { pro }, account: { "KEY-1" })
     }
 
     private func note(pro: Bool) -> String? {
-        MainSettingsView.engineNote(onDeviceStandsInForCloud: coordinator(pro: pro).onDeviceStandsInForCloud)
+        let flow = coordinator(pro: pro)
+        return MainSettingsView.engineNote(onDeviceStandsInForCloud: flow.onDeviceStandsInForCloud, pausedUntil: flow.cloudPausedUntil)
     }
 
-    func testCloudChosenWithoutProOrAKeySaysOnDeviceIsUsed() {
+    /// TASK-26 changed the words: there is no plan called Pro to wait for any more — $5 or $15 brings cloud back.
+    func testCloudChosenWithoutAPlanOrAKeySaysOnDeviceIsUsed() {
         AppSettings.shared.transcriptionEngine = "cloud"
-        XCTAssertEqual(note(pro: false), "On-device is used until Pro or your own key is set.")
+        XCTAssertEqual(note(pro: false), "On-device is used until a plan or your own key is set.")
+    }
+
+    /// TASK-26 — the plan's cloud dictation used up: the line says so and when cloud comes back, not "until a plan".
+    func testAUsedUpPeriodSaysWhenCloudComesBack() {
+        AppSettings.shared.transcriptionEngine = "cloud"
+        let reset = Date().addingTimeInterval(5 * 86400)
+        _ = CloudDictationPause.limitReached(until: reset, account: "KEY-1")
+        XCTAssertEqual(note(pro: true), TranscriptionCoordinator.cloudDictationPausedLine(until: reset))
+        XCTAssertEqual(note(pro: false), "On-device is used until a plan or your own key is set.", "the plan ended too")
+        AppSettings.shared.groqKey = "gsk_test"
+        XCTAssertNil(note(pro: true), "the user's own key keeps cloud in use")
+        AppSettings.shared.groqKey = ""
+        _ = CloudDictationPause.limitReached(until: Date().addingTimeInterval(-1), account: "KEY-1")
+        XCTAssertNil(note(pro: true), "past the reset, cloud is back")
     }
 
     /// The paired cases: cloud in use — Pro, or the user's own key — and the on-device choice have no line.

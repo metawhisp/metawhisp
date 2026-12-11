@@ -19,17 +19,17 @@ final class ExtractorWholeMeetingTests: XCTestCase {
         }
     }
 
-    private func taskPrompt(_ fragments: [String], route: ExtractionRoute,
+    private func taskPrompt(_ fragments: [String], route: TextRoute,
                             existing: [TaskItem] = []) -> String {
         TaskExtractor().buildPrompt(fragments: fragments, existing: existing, startedAt: started,
                                     source: .call, route: route, now: started)
     }
 
-    private func memoryPrompt(_ fragments: [String], route: ExtractionRoute, existing: [UserMemory] = []) -> String {
+    private func memoryPrompt(_ fragments: [String], route: TextRoute, existing: [UserMemory] = []) -> String {
         MemoryExtractor().buildPrompt(fragments: fragments, existing: existing, route: route)
     }
 
-    private let pro = ExtractionRoute.pro(licenseKey: "k")
+    private let pro = TextRoute.pro(licenseKey: "k")
 
     // MARK: - Tasks
 
@@ -53,7 +53,7 @@ final class ExtractorWholeMeetingTests: XCTestCase {
     }
 
     func testOwnKeyKeepsTodaysSizeAndNowTheEnd() {
-        let prompt = taskPrompt(meeting(count: 40, each: 1_125), route: .byok)
+        let prompt = taskPrompt(meeting(count: 40, each: 1_125), route: .ownKey(.testSetup))
         XCTAssertLessThanOrEqual(prompt.utf16.count, 20_000)
         XCTAssertTrue(prompt.contains("--- fragment 1 ---"))
         XCTAssertTrue(prompt.hasSuffix(endMarker))
@@ -61,7 +61,7 @@ final class ExtractorWholeMeetingTests: XCTestCase {
 
     func testEmojiStayWithinTheUnitsTheProxyCounts() {
         let fragments = [String(repeating: "\u{1F600}", count: 100_000) + endMarker]
-        for route in [pro, ExtractionRoute.byok] {
+        for route in [pro, TextRoute.ownKey(.testSetup)] {
             let prompt = taskPrompt(fragments, route: route)
             XCTAssertLessThanOrEqual(prompt.utf16.count, route.unitLimit, "\(route)")
             XCTAssertTrue(prompt.hasSuffix(endMarker), "\(route)")
@@ -72,7 +72,7 @@ final class ExtractorWholeMeetingTests: XCTestCase {
     /// (FEAT-0005: the calendar block that also went into the header is gone.)
     func testAHugeCalendarAndTaskListCannotCrowdOutTheMeeting() {
         let existing = (1...200).map { TaskItem(taskDescription: "Task \($0) " + String(repeating: "x", count: 400)) }
-        for route in [pro, ExtractionRoute.byok] {
+        for route in [pro, TextRoute.ownKey(.testSetup)] {
             let prompt = taskPrompt(meeting(count: 40, each: 1_125), route: route, existing: existing)
             XCTAssertLessThanOrEqual(prompt.utf16.count, route.unitLimit, "\(route)")
             XCTAssertTrue(prompt.contains("Conversation fragments to analyze"), "\(route)")
@@ -88,7 +88,7 @@ final class ExtractorWholeMeetingTests: XCTestCase {
     func testOversizedCharactersInTheHeaderCannotPushTheMeetingOut() {
         let heavy = "a" + String(repeating: "\u{0301}", count: 150_000)   // one Character, 150,001 units
         let existing = [TaskItem(taskDescription: heavy), TaskItem(taskDescription: "Call the dentist")]
-        for route in [pro, ExtractionRoute.byok] {
+        for route in [pro, TextRoute.ownKey(.testSetup)] {
             let prompt = taskPrompt(meeting(count: 40, each: 1_125), route: route, existing: existing)
             XCTAssertLessThanOrEqual(prompt.utf16.count, route.unitLimit, "\(route)")
             XCTAssertTrue(prompt.contains("Conversation fragments to analyze"), "\(route)")
@@ -126,8 +126,8 @@ final class ExtractorWholeMeetingTests: XCTestCase {
     }
 
     func testMemoriesOverTheLimitAndOnOwnKeyKeepTheEnd() {
-        let cases: [(ExtractionRoute, [String])] = [(pro, meeting(count: 160, each: 1_250)),
-                                                    (.byok, meeting(count: 40, each: 1_125))]
+        let cases: [(TextRoute, [String])] = [(pro, meeting(count: 160, each: 1_250)),
+                                                    (.ownKey(.testSetup), meeting(count: 40, each: 1_125))]
         for (route, fragments) in cases {
             let prompt = memoryPrompt(fragments, route: route)
             XCTAssertLessThanOrEqual(prompt.utf16.count, route.unitLimit, "\(route)")
@@ -143,7 +143,7 @@ final class ExtractorWholeMeetingTests: XCTestCase {
         let existing = [combining, String(repeating: family, count: 2_000), "User lives in Lisbon"].map {
             UserMemory(content: $0, category: "system", sourceApp: "test", confidence: 0.9)
         }
-        for route in [pro, ExtractionRoute.byok] {
+        for route in [pro, TextRoute.ownKey(.testSetup)] {
             let prompt = memoryPrompt(meeting(count: 40, each: 1_125), route: route, existing: existing)
             XCTAssertLessThanOrEqual(prompt.utf16.count, route.unitLimit, "\(route)")
             XCTAssertTrue(prompt.contains("Conversation fragments to analyze"), "\(route)")
@@ -159,7 +159,7 @@ final class ExtractorWholeMeetingTests: XCTestCase {
                        sourceApp: "test", confidence: 0.9)
         }
         let fragments = [String(repeating: "\u{1F600}", count: 30_000) + endMarker]
-        for route in [pro, ExtractionRoute.byok] {
+        for route in [pro, TextRoute.ownKey(.testSetup)] {
             let prompt = memoryPrompt(fragments, route: route, existing: existing)
             XCTAssertLessThanOrEqual(prompt.utf16.count, route.unitLimit, "\(route)")
             XCTAssertTrue(prompt.contains("omitted for space)"), "\(route)")

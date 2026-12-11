@@ -110,8 +110,9 @@ final class RealtimeScreenReactor: ObservableObject {
 
         do {
             let response: String
-            // ITER-039 — local LLM takes priority when loaded.
-            if LocalLLMService.shared.isReady {
+            // TASK-30 — the one route every feature uses.
+            switch TextRoute.current() {
+            case .local:
                 // 512 tokens: the response now carries a "fulfilled" array on top
                 // of the task JSON — 256 truncated it (review finding).
                 // maxUserChars 4000: the default 2000 equals the OCR cap alone,
@@ -122,7 +123,7 @@ final class RealtimeScreenReactor: ObservableObject {
                     system: Self.systemPrompt, user: prompt,
                     maxUserChars: 4000, maxTokens: 512
                 )
-            } else if LicenseService.shared.isPro, let key = LicenseService.shared.licenseKey {
+            case .pro(let key):
                 // ITER-041 Phase C — relevance gate. Skip the medium-tier
                 // extraction when the cheap gate sees no action signal.
                 // ITER-057.5 — bypassed when fulfillment candidates exist: the
@@ -155,16 +156,10 @@ final class RealtimeScreenReactor: ObservableObject {
                     }
                 }
                 response = try await callProProxy(system: Self.systemPrompt, user: prompt, licenseKey: key)
-            } else {
-                let apiKey = settings.activeAPIKey
-                guard !apiKey.isEmpty else { return }
-                let provider = LLMProvider(rawValue: settings.llmProvider) ?? .openai
-                response = try await llm.complete(
-                    system: Self.systemPrompt,
-                    user: prompt,
-                    apiKey: apiKey,
-                    provider: provider
-                )
+            case .ownKey(let setup):
+                response = try await llm.complete(system: Self.systemPrompt, user: prompt, setup: setup)
+            case .none:
+                return
             }
 
             guard let parsed = Self.parseReaction(response) else {
@@ -803,8 +798,6 @@ final class RealtimeScreenReactor: ObservableObject {
     }
 
     private var hasLLMAccess: Bool {
-        !settings.activeAPIKey.isEmpty
-            || LicenseService.shared.isPro
-            || LocalLLMService.shared.isReady
+        TextRoute.current() != .none
     }
 }

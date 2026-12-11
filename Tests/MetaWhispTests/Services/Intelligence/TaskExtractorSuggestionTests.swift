@@ -37,7 +37,7 @@ final class TaskExtractorSuggestionTests: XCTestCase {
     private func pass(_ id: UUID, answer: String) async throws -> (prompt: String, run: TaskExtractor.SuggestionRun?) {
         var sent = ""
         let result = try await TaskExtractor().suggest(conversationId: id, in: ModelContext(container),
-                                                       route: .byok, now: now) { _, user in
+                                                       route: .ownKey(.testSetup), now: now) { _, user in
             sent = user
             return answer
         }
@@ -134,7 +134,7 @@ final class TaskExtractorSuggestionTests: XCTestCase {
     func testGarbageIsUnparseable() async throws {
         let (id, _) = try conversation("dictation", ["I need to call the dentist about the appointment."])
         let result = try await TaskExtractor().suggest(conversationId: id, in: ModelContext(container),
-                                                       route: .byok, now: now) { _, _ in "{\"tasks\": [{\"descr" }
+                                                       route: .ownKey(.testSetup), now: now) { _, _ in "{\"tasks\": [{\"descr" }
         guard case .unparseable = result else { return XCTFail("\(result)") }
     }
 
@@ -142,7 +142,7 @@ final class TaskExtractorSuggestionTests: XCTestCase {
         let (id, _) = try conversation("dictation", ["ok"])
         var called = false
         let result = try await TaskExtractor().suggest(conversationId: id, in: ModelContext(container),
-                                                       route: .byok, now: now) { _, _ in called = true; return "" }
+                                                       route: .ownKey(.testSetup), now: now) { _, _ in called = true; return "" }
         guard case .nothingToSend = result else { return XCTFail("\(result)") }
         XCTAssertFalse(called)
     }

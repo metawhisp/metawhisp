@@ -917,6 +917,37 @@ final class ChatErrandToolTests: XCTestCase {
         }
     }
 
+    /// TASK-30, Codex review 1: a change confirmed after the user picked their own provider does not send the chat
+    /// to Pro for a follow-up. While Pro is chosen it still does.
+    func testAFollowUpGoesToProOnlyWhileProIsChosen() async throws {
+        let settings = AppSettings.shared
+        let saved = settings.textUsesPro
+        defer { settings.textUsesPro = saved }
+        for (usesPro, expected) in [(false, 0), (true, 1)] {
+            settings.textUsesPro = usesPro
+            let store = try container()
+            let chat = ChatService()
+            chat.configure(modelContainer: store)
+            var asked = 0
+            chat.proLicenseKey = { "LICENSE-1" }
+            chat.chatWithTools = { _, _, _, _ in
+                asked += 1
+                return ChatService.NativeChatResponse(text: "Added it.", toolCall: nil, finishReason: "stop")
+            }
+            let parent = ChatMessage(sender: "ai", text: "")
+            parent.originatingUserPrompt = "add a task to reply to Sam"
+            parent.toolCallIdNative = "call-1"
+            let context = ModelContext(store)
+            context.insert(parent)
+            try context.save()
+            await chat.continueAfterToolExecution(
+                parentMessageId: parent.id,
+                toolCall: .init(id: "call-1", tool: "addTask", args: ["description": "Reply to Sam"]),
+                toolResult: .init(ok: true, summary: "Added task: Reply to Sam", auditId: nil))
+            XCTAssertEqual(asked, expected, "Pro chosen: \(usesPro)")
+        }
+    }
+
     /// Review of B2, P1: after the user confirms a change, MetaChat's
     /// follow-up is never offered the errand, and an errand call it makes
     /// anyway becomes no confirm bubble: a Yes on it would start nothing.
@@ -1613,6 +1644,31 @@ final class ChatErrandToolTests: XCTestCase {
         let noPro = ErrandOutcome(ending: .noPro, answer: nil, sources: [URL(string: "https://jokes.test/1")!],
                                   sheet: nil, rows: 1, retryAt: Date(timeIntervalSinceNow: 3600))
         XCTAssertEqual(ChatService.errandResultText(noPro), "The errand failed.\n\nSources:\n1. https://jokes.test/1")
+    }
+
+    /// TASK-38 — on the user's own key a failure is their provider's, and is said so: a key it did not take, or no
+    /// answer. Nothing is said of Pro, of the agent's service or of a report. On MetaWhisp's server the lines are
+    /// the approved ones.
+    func testOnAnOwnKeyAFailureIsTheProvidersOwn() {
+        func outcome(_ ending: ErrandRecord.Ending, provider: String?) -> ErrandOutcome {
+            var outcome = ErrandOutcome(ending: ending, answer: nil, sources: [], sheet: nil, rows: 0)
+            outcome.provider = provider
+            return outcome
+        }
+        XCTAssertEqual(ChatService.errandEndingLine(outcome(.noPro, provider: "Claude")),
+                       "The errand failed: Claude did not accept your key. Check the key in Settings.")
+        XCTAssertEqual(ChatService.errandEndingLine(outcome(.unavailable, provider: "OpenAI")),
+                       "The errand failed: OpenAI did not answer. Ask again later.")
+        XCTAssertEqual(ChatService.errandEndingLine(outcome(.noPro, provider: nil)), "The errand failed.")
+        XCTAssertEqual(ChatService.errandEndingLine(outcome(.unavailable, provider: nil)),
+                       "The errand failed: the agent's service did not answer. A report of the failure goes to MetaWhisp.")
+        XCTAssertEqual(ChatService.errandEndingLine(outcome(.done, provider: "Claude")), "Done.")
+        XCTAssertEqual(ChatService.errandEndingLine(outcome(.stuck, provider: "Claude")),
+                       "Stopped: the errand was not getting anywhere.")
+        // An outcome kept before the field existed reads as the server's.
+        let kept = Data(#"{"ending":"unavailable","sources":[],"rows":0}"#.utf8)
+        XCTAssertNil(try? JSONDecoder().decode(ErrandOutcome.self, from: kept).provider ?? nil)
+        XCTAssertEqual((try? JSONDecoder().decode(ErrandOutcome.self, from: kept))?.ending, .unavailable)
     }
 
     /// ITER-076 I-06b: the agent's service did not answer — the line the owner

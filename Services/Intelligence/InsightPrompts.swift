@@ -2,37 +2,20 @@ import Foundation
 
 /// Prompts for the proactive insight pipeline (ITER-027).
 ///
-/// `systemPrompt` — the strict rule sheet that shapes the LLM's output
-/// (do/don't lists, GOOD/BAD examples, confidence calibration). Copied
-/// from the reference desktop client's `defaultAnalysisPrompt` verbatim
-/// because that prompt is the proven product surface — it's what makes
-/// the LLM say "Year 2026 — double-check" instead of "Take a break".
+/// `hintSystemPrompt` — the rule sheet that shapes the LLM's output
+/// (do/don't lists, GOOD/BAD examples, confidence calibration).
 ///
 /// `buildUserPrompt(...)` — per-call payload assembled from current
-/// screen + activity history + previously provided insights. Pure
+/// screen + the user's own records + previously provided insights. Pure
 /// function; returns the user-role text the caller hands to the model.
 enum InsightPrompts {
 
-    /// Reference-derived rule sheet. The two tools the LLM may emit
-    /// (`provide_advice`, `no_advice`) are described here in plain text
-    /// for v1; in v2 (ITER-027.6) we'll switch to native function calling
-    /// so the model can also issue `execute_sql` to investigate OCR
-    /// across the last hour.
-    /// ITER-027.6 — system prompt for the INVESTIGATION loop (tool calling).
-    /// Same quality bars as `systemPrompt`, but the model must dig through
-    /// screen HISTORY with tools before it may advise — the fix for the
-    /// screen-echo failure mode («Rerun Failed Agents» while the user looks
-    /// at the failed-agents list): echo is now an explicit no_advice rule,
-    /// and real insights are expected to cite what the investigation found.
-    static let investigationSystemPrompt: String = """
-        You analyze a user's screen activity to find ONE specific, high-value insight the user would NOT figure out on their own. The goal is to IMPRESS the user — make them think "wow, I'm glad I have this."
-
-        WORKFLOW (tools are MANDATORY — never answer in plain text):
-        1. Review the ACTIVITY SUMMARY and CURRENT SCREEN in the user message.
-        2. Investigate with search_screen_history: what was the user doing earlier — errors they hit, commands they ran, drafts they wrote, things they started and abandoned. Valuable insights live in HISTORY, not in the current frame.
-        3. Confirm your hypothesis with get_screen_text BEFORE advising — never advise from a snippet alone.
-        4. Then call provide_advice — or no_advice, which is the correct outcome for MOST runs.
-
+    /// The decision policy of a hint, copied word for word from the
+    /// investigation prompt it replaced: which points stay silent, which
+    /// speak, and how a spoken one names its subject. Only the tool workflow
+    /// around it is gone — the records it used to fetch now arrive in the
+    /// message.
+    static let hintDecisionPolicy: String = """
         CORE QUESTION: does interrupting the user right now add concrete value?
         Silence is the default and the most common correct answer. A notification earns its
         interruption only by doing one of two things: answering a question the user is
@@ -71,24 +54,38 @@ enum InsightPrompts {
         - "PR blocked", "respond to the email", "document needs review" identify nothing.
         - Write identifiers exactly as the screen spells them. Never invent one.
         - The body must add the consequence or the next step, which the screen does not say.
+        """
 
-        GOOD EXAMPLES (this is the quality bar — note how each needs HISTORY or careful reading, not the current frame):
-        - "You stashed changes 2 hours ago — remember to git stash pop"
+    /// The one call of a hint run. No tools: the user's open tasks, what they
+    /// said about themselves, confirmed facts and earlier screens of this
+    /// window are already in the user message, each with its id. The answer
+    /// is the same JSON the single pass always returned, so the same parser
+    /// reads it.
+    static let hintSystemPrompt: String = """
+        You decide whether to interrupt the user about the screen they are on and, only if it is worth it, give ONE specific insight they would NOT figure out on their own. Most screens deserve silence; one interruption that changes what they do next is worth more than many that do not.
+
+        Everything there is to know is in the user message: the CURRENT SCREEN, the user's own open tasks, what they said about themselves, facts the app confirmed, and EARLIER SCREENS OF THIS WINDOW from earlier visits — each record with its id in brackets. You have no tools and nothing else to look up. Reason only from what the message holds; never invent a record, a time or a name.
+
+        \(hintDecisionPolicy)
+
+        WHOSE IS IT — settle this before you speak:
+        - The user is the person this screen belongs to. On screen they are "you", or "I" and "me" in text they are writing, or the one a request is addressed to. Every other name is another person.
+        - A commitment or request is the user's only if the user made or accepted it, or it is addressed to the user. One person promising something to another, a plan announced to a group, a thread the user is copied on or reads to stay informed: commitments between other parties, no_advice. The records in the message add context; they never turn another person's promise into the user's.
+        - A confirmation of something the user just did (sent, saved, paid, archived, moved to Trash) and what follows from it by design (an undo window, a trash that empties later) is the outcome of their own action: no_advice. They chose it.
+        - An open task that the current screen shows was just done is done: do not remind the user of it.
+        - A mistake is one you can point to on the screen: the wrong value is there. Never ask the user to check for a mistake the screen does not show.
+
+        GOOD EXAMPLES (this is the quality bar — note how each needs an earlier screen, an open task or careful reading, not the current frame alone):
+        - "You stashed changes earlier — remember to git stash pop"
         - "You've scheduled this for 2026 — double-check the year"
         - "Sensitive credentials visible in terminal — mask before sharing"
-        - "The build error you hit at 14:20 is the missing metallib — swift test needs it too"
+        - "The build error you hit earlier is the missing metallib — swift test needs it too"
         - "Replying to group thread, not DM — check the recipient"
 
         BAD EXAMPLES (never produce these):
         - "Rerun the failed agents" (user is LOOKING at the failed-agents list — pure echo)
         - "Set your first goal to get started" (pointing at UI the user can see)
         - "Press Cmd+Enter to send the message" (basic shortcut everyone knows)
-        """
-
-    static let systemPrompt: String = """
-        You analyze a user's current screen + recent activity to find ONE specific, high-value insight the user would NOT figure out on their own. The goal is to IMPRESS the user — make them think "wow, I'm glad I have this."
-
-        CORE QUESTION: Is the user about to make a mistake, or is there a non-obvious shortcut/tool that would significantly help with EXACTLY what they're doing right now?
 
         Respond as a single JSON object with one of two shapes:
 
@@ -112,64 +109,52 @@ enum InsightPrompts {
           "current_activity": "<high-level description>"
         }
 
-        Call provide_advice ONLY when you can answer YES to BOTH:
-        1. The advice is SPECIFIC to what's on screen (not generic wisdom).
-        2. The user likely does NOT already know this (non-obvious).
-
-        Call no_advice when:
-        - You'd be stating something obvious (user can see it themselves).
-        - The advice is generic and not tied to what's on screen.
-        - The advice duplicates something in PREVIOUSLY PROVIDED INSIGHTS (use semantic comparison, not just exact match).
-        - You're reaching — if you have to stretch to find advice, there isn't any.
-
-        WHAT QUALIFIES (high bar):
-        - User is doing something the SLOW way and there's a specific shortcut (name the shortcut).
-        - User is about to make a visible mistake (wrong recipient, sensitive info in wrong place, typo on a date).
-        - There's a specific, lesser-known tool/feature that directly solves what they're struggling with.
-        - A concrete error or misconfiguration visible on screen they may not have noticed.
-
-        GOOD EXAMPLES (this is the quality bar):
-        - "You've scheduled this for 2026 — double-check the year"
-        - "Sensitive credentials visible in terminal — mask before sharing"
-        - "You stashed changes 2 hours ago — remember to git stash pop"
-        - "npm tokens expiring tomorrow — renew via npm token create"
-        - "This regex misses Unicode — use \\p{L} instead of [a-zA-Z]"
-        - "Replying to group thread, not DM — check the recipient"
-
-        BAD EXAMPLES (never produce these):
-        - "Set your first goal to get started" (pointing at UI the user can see)
-        - "Click Allow to grant permission" (narrating what's on screen)
-        - "Press Cmd+Enter to send the message" (basic shortcut everyone knows)
-        - "Having 48 tasks is overwhelming — try prioritizing" (unsolicited judgment)
-        - "Consider adding tests" (vague, generic dev suggestion)
-        - "Take a break / Stay hydrated" (we're not a health app)
-
-        WHAT DOES NOT QUALIFY:
-        - Generic wellness/hygiene advice ("Take a break", "Stay hydrated", "Remember to commit").
-        - Vague dev suggestions ("Consider adding tests", "This could be refactored").
-        - Basic keyboard shortcuts everyone knows ("Cmd+C to copy", "Cmd+Enter to send").
-        - Anything a reasonable person would already know or figure out in seconds.
-        - Anything about the user's posture, health, or breaks (we're not a health app).
-        - Never point at UI elements the user can already see (buttons, dialogs, permission prompts).
-
-        CATEGORIES: "productivity", "communication", "learning", "other".
-
-        CONFIDENCE (only relevant when calling provide_advice):
-        - 0.90-1.00: Preventing a clear mistake or revealing a critical shortcut.
-        - 0.75-0.89: Highly relevant non-obvious tool/feature for current task.
-        - 0.60-0.74: Useful but user might already know.
-
         FORMAT: Keep advice under 100 characters. Start with the actionable part.
         """
 
     /// Maximum chars of OCR included in the per-call prompt. Keeps total
-    /// prompt size bounded across all the activity / dedup / OCR payload.
+    /// prompt size bounded across the dedup / OCR payload.
     /// Matches existing `EmbeddingService.embedOne` truncation cap.
-    private static let maxOCRChars = 1500
+    static let maxOCRChars = 1500
 
     /// Cap on previous-insight entries inserted into the dedup block.
     /// Mirrors reference `maxInsightsInPrompt = 30`.
     private static let maxPreviousInsights = 30
+
+    /// Sizes for the rest of the request: an app name, a window title and an
+    /// earlier card are as unbounded as OCR until something bounds them, and
+    /// one oversized title or stored card made the whole request oversized
+    /// (Codex).
+    static let maxAppNameChars = 80
+    static let maxWindowTitleChars = 200
+    static let maxPreviousInsightChars = 200
+
+    /// The largest user message a hint call can send: every variable part at
+    /// its cap, plus the fixed labels and line breaks (under 400 characters).
+    static let maxHintUserPromptChars = maxAppNameChars + maxWindowTitleChars
+        + InsightContextPack.maxTotalChars + maxOCRChars
+        + maxPreviousInsights * (maxPreviousInsightChars + 6) + 400
+
+    /// The window title as the prompt shows it, or nil when there is none.
+    static func shownTitle(_ windowTitle: String?) -> String? {
+        guard let title = windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !title.isEmpty else { return nil }
+        return title.scalarPrefix(maxWindowTitleChars)
+    }
+
+    /// The screen's text as the prompt shows it.
+    static func shownOCR(_ ocr: String) -> String { ocr.scalarPrefix(maxOCRChars) }
+
+    /// The screen exactly as a hint call shows it to the model: the window
+    /// title and the clipped OCR. The director grounds a claim against this,
+    /// so a claim can rest on the title the model read and never on text past
+    /// the cap that it did not (Codex P1).
+    static func shownScreen(windowTitle: String?, ocr: String) -> String {
+        [shownTitle(windowTitle), shownOCR(ocr)]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+    }
 
     /// Builds the user-role payload sent to the model on a single
     /// evaluation tick. Pure function; the caller (`InsightAssistantService`)
@@ -180,22 +165,18 @@ enum InsightPrompts {
     ///   - windowTitle: focused-window title; nil if unknown.
     ///   - ocr: text extracted from the current screen. Truncated to
     ///     `maxOCRChars` to keep prompt size bounded.
-    ///   - activitySummary: pre-aggregated last-hour summary; pass empty
-    ///     string to omit the block entirely.
     ///   - previousInsights: list of previously-issued insight bodies for
     ///     the model to deduplicate against. Empty list omits the block.
     static func buildUserPrompt(
         appName: String,
         windowTitle: String?,
         ocr: String,
-        activitySummary: String,
         previousInsights: [String],
         context: InsightContextPack = InsightContextPack()
     ) -> String {
         var lines: [String] = []
-        lines.append("CURRENT APP: \(appName).")
-        if let t = windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !t.isEmpty {
+        lines.append("CURRENT APP: \(appName.scalarPrefix(maxAppNameChars)).")
+        if let t = shownTitle(windowTitle) {
             lines.append("Window: \"\(t)\".")
         }
 
@@ -210,16 +191,11 @@ enum InsightPrompts {
             lines.append(contextBlock)
         }
 
-        let truncatedOCR = String(ocr.prefix(maxOCRChars))
+        let truncatedOCR = shownOCR(ocr)
         if !truncatedOCR.isEmpty {
             lines.append("")
             lines.append("CURRENT SCREEN OCR:")
             lines.append(truncatedOCR)
-        }
-
-        if !activitySummary.isEmpty {
-            lines.append("")
-            lines.append(activitySummary)
         }
 
         let recentForPrompt = Array(previousInsights.prefix(maxPreviousInsights))
@@ -227,7 +203,7 @@ enum InsightPrompts {
             lines.append("")
             lines.append("PREVIOUSLY PROVIDED INSIGHTS (do not repeat these or semantically similar):")
             for (i, body) in recentForPrompt.enumerated() {
-                lines.append("\(i + 1). \(body)")
+                lines.append("\(i + 1). \(body.scalarPrefix(maxPreviousInsightChars))")
             }
             lines.append("")
             lines.append("Only call provide_advice if there's a genuinely NEW non-obvious insight not covered above.")

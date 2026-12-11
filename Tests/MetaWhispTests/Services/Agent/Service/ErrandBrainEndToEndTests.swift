@@ -356,25 +356,24 @@ final class ErrandBrainEndToEndTests: XCTestCase {
     }
 
     /// № 14, 263: the app's service has a run for an errand, so a Pro user
-    /// can run one, and no one else can — since U1 (owner, 2026-10-25) with
-    /// the Ultra switch on: here it is on; the switch off is the next test.
-    /// Pro is read as the app reads it, from the license (its keychain is
-    /// empty under XCTest), and the switch from the app's own defaults, both
-    /// put back after. A start is tried only on a service behind the same
-    /// switch whose browser is the fixture one: never the user's Chrome,
+    /// can run one, and no one else can — on the plan alone since TASK-34
+    /// (owner, 2026-12-02): the Ultra switch is off here, and on in the next
+    /// test. Pro is read as the app reads it, from the license (its keychain
+    /// is empty under XCTest), and the switch from the app's own defaults,
+    /// both put back after. A start is tried only on a service behind the
+    /// same gate whose browser is the fixture one: never the user's Chrome,
     /// whatever breaks.
     func testTheAppsServiceRunsErrandsForAProUserOnly() async throws {
-        let putBack = Self.setTheAppsSwitch(ultra: true)
+        let putBack = Self.setTheAppsSwitch(ultra: false)
         defer { putBack() }
         let license = LicenseService.shared
-        // Stage 8b (8.5): MetaChat offers an errand with or without Pro; only with Pro can one start.
         license.isPro = true
-        XCTAssertTrue(AgentService.shared.canStartErrands, "with Pro and the switch on, the app can run an errand")
+        XCTAssertTrue(AgentService.shared.canStartErrands, "with Pro, the app can run an errand")
         license.isPro = false
         XCTAssertFalse(AgentService.shared.canStartErrands, "without Pro it cannot")
 
         let model = Self.model(verdict: { _ in RecordedModel.verdict(complete: true) })
-        let service = behindTheAppsSwitch(model)
+        let service = behindThePlan(model)
         XCTAssertEqual(service.start(goal: Self.goal, origin: .chat(messageID: UUID())), .refused(.notPro),
                        "without Pro the start is refused")
         XCTAssertTrue(model.requests.isEmpty, "and nothing is asked")
@@ -383,38 +382,31 @@ final class ErrandBrainEndToEndTests: XCTestCase {
         service.stop(id)
     }
 
-    /// U1 (owner, 2026-10-25): the browser agent is not part of Pro. With the
-    /// Ultra switch off the app's service runs no errand — for a Pro user or
-    /// anyone else — and asks nothing of a model; the pair of the test above,
-    /// the switch its only difference.
-    func testWithTheUltraSwitchOffTheAppsServiceRunsNoErrandEvenForPro() async throws {
-        let putBack = Self.setTheAppsSwitch(ultra: false)
+    /// The Ultra switch opens the agent to nobody (TASK-34): on, without Pro,
+    /// the app's service offers and runs no errand and asks nothing of a
+    /// model; with Pro it runs as with the switch off.
+    func testTheUltraSwitchOpensTheAgentToNobody() async throws {
+        let putBack = Self.setTheAppsSwitch(ultra: true)
         defer { putBack() }
         let license = LicenseService.shared
-        for pro in [true, false] {
-            license.isPro = pro
-            XCTAssertFalse(AgentService.shared.canStartErrands, "the switch off, Pro \(pro): no errand can start")
-        }
-
-        let model = Self.model(verdict: { _ in RecordedModel.verdict(complete: true) })
-        let service = behindTheAppsSwitch(model)
-        license.isPro = true
-        XCTAssertEqual(service.start(goal: Self.goal, origin: .chat(messageID: UUID())), .refused(.unavailable),
-                       "Pro alone no longer starts an errand")
         license.isPro = false
-        XCTAssertEqual(service.start(goal: Self.goal, origin: .chat(messageID: UUID())), .refused(.notPro),
-                       "without Pro it is refused as before")
+        XCTAssertFalse(AgentService.shared.canRunErrands, "without Pro none is offered")
+        let model = Self.model(verdict: { _ in RecordedModel.verdict(complete: true) })
+        let service = behindThePlan(model)
+        XCTAssertEqual(service.start(goal: Self.goal, origin: .chat(messageID: UUID())), .refused(.notPro))
         try? await Task.sleep(for: .milliseconds(20))
         XCTAssertTrue(model.requests.isEmpty, "nothing is asked")
+        license.isPro = true
+        XCTAssertTrue(AgentService.shared.canRunErrands)
     }
 
-    /// A service on the fixture browser behind the switch the app's service
-    /// reads (`UltraFeatures.isOn`), Pro from the license.
-    private func behindTheAppsSwitch(_ model: RecordedModel) -> AgentService {
+    /// A service on the fixture browser behind the gate the app's service
+    /// reads (the plan), Pro from the license.
+    private func behindThePlan(_ model: RecordedModel) -> AgentService {
         AgentService(link: FixedLink(WebViewBridge()), keepAwake: KeepAwake(create: { 1 }, release: { _ in }),
                      store: ErrandRecordStore(directory: folder), notificationCenter: NotificationCenter(),
                      makeRunner: AgentRun.answering(client: model.client, engine: Self.jev().engine, startPage: Self.start),
-                     schedule: { _, _ in }, settings: AgentSettings.allowedForTests.gated(by: { UltraFeatures.isOn() }))
+                     schedule: { _, _ in }, settings: AgentSettings.allowedForTests.gated(by: { LicenseService.shared.isPro }))
     }
 
     /// Sets the app's Ultra switch and turns the user's own agent switch on —

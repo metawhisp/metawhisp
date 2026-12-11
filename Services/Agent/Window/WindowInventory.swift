@@ -20,6 +20,11 @@ enum WindowInventory {
         "com.apple.passwords", "com.apple.keychainaccess", "com.agilebits.onepassword7", "com.1password.1password",
         "com.bitwarden.desktop", "com.apple.systempreferences", "com.apple.systemsettings", "com.apple.securityagent",
         "com.apple.coreautha", "com.apple.loginwindow",
+        // TASK-3.11 — terminals, script runners and the process list: there a typed line or a press runs a command
+        // or ends a process, so an act left to the user could be reached through them.
+        "com.apple.terminal", "com.apple.activitymonitor", "com.apple.scripteditor2", "com.apple.automator",
+        "com.googlecode.iterm2", "dev.warp.warp-stable", "net.kovidgoyal.kitty", "org.alacritty",
+        "com.github.wez.wezterm", "com.mitchellh.ghostty", "co.zeit.hyper",
     ]
 
     static func mayList(bundleID: String?) -> Bool {

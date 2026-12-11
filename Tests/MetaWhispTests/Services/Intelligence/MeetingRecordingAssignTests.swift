@@ -102,8 +102,9 @@ final class MeetingRecordingAssignTests: XCTestCase {
                                                          llmTitle: "Kickoff"), "Kickoff")
     }
 
-    /// Back-to-back: A is stopped at B's start, B starts, and A's transcript
-    /// is saved after B's. Each keeps its own event and name.
+    /// Back-to-back: A is stopped when the person moves to B's call (TASK-46),
+    /// B starts, and A's transcript is saved after B's. Each keeps its own
+    /// event and name.
     func testBackToBackMeetingsKeepTheirOwnEvents() throws {
         let aStop = start.addingTimeInterval(1500)
         let a = RecordingContext.calendar(occurrence("a", title: "Planning", at: start), startedAt: start).stopped(at: aStop)

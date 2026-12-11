@@ -50,7 +50,14 @@ final class AppSettings: ObservableObject {
     @AppStorage("processingMode") var processingMode: String = "raw"
     @AppStorage("translateTo") var translateTo: String = "en"
     @AppStorage("pillStyle") var pillStyle: String = "capsule" // capsule, dotglow, island, glow
-    @AppStorage("llmProvider") var llmProvider: String = "openai" // openai, cerebras
+    /// The provider the user's own key is for (`LLMProvider`'s raw values).
+    @AppStorage("llmProvider") var llmProvider: String = "openai"
+    /// TASK-30 — a Pro user's text goes to the MetaWhisp server until they pick their own provider in Settings
+    /// (`TextRoute`). True by default, so every Pro user keeps the server.
+    @AppStorage("textUsesPro") var textUsesPro: Bool = true
+    /// TASK-30 — the model the user picked for each provider, as JSON (`LLMModelChoices`); a provider without one
+    /// uses its default.
+    @AppStorage("llmModels") var llmModelsRaw: String = ""
     @AppStorage("transcriptionEngine") var transcriptionEngine: String = "ondevice" // ondevice, cloud
     /// A1 — Pro was activated on this Mac, so its one automatic switch to cloud is spent (`ProCloudDefault`).
     @AppStorage(ProCloudDefault.key) var proCloudDefaultApplied: Bool = false
@@ -417,15 +424,46 @@ final class AppSettings: ObservableObject {
     // MARK: - API Keys (stored in Keychain)
 
     @Published var openaiKey: String {
-        didSet { KeychainHelper.save(key: "com.metawhisp.openaiKey", value: openaiKey) }
+        didSet {
+            KeychainHelper.save(key: "com.metawhisp.openaiKey", value: openaiKey)
+            textKeysMoved()   // TASK-26
+        }
     }
 
     @Published var cerebrasKey: String {
-        didSet { KeychainHelper.save(key: "com.metawhisp.cerebrasKey", value: cerebrasKey) }
+        didSet {
+            KeychainHelper.save(key: "com.metawhisp.cerebrasKey", value: cerebrasKey)
+            textKeysMoved()   // TASK-26
+        }
+    }
+
+    /// TASK-30 — the user's own keys for the text providers that have no other use in the app.
+    @Published var anthropicKey: String {
+        didSet {
+            KeychainHelper.save(key: "com.metawhisp.anthropicKey", value: anthropicKey)
+            textKeysMoved()   // TASK-26
+        }
+    }
+
+    @Published var openrouterKey: String {
+        didSet {
+            KeychainHelper.save(key: "com.metawhisp.openrouterKey", value: openrouterKey)
+            textKeysMoved()   // TASK-26
+        }
+    }
+
+    @Published var aimlapiKey: String {
+        didSet {
+            KeychainHelper.save(key: "com.metawhisp.aimlapiKey", value: aimlapiKey)
+            textKeysMoved()   // TASK-26
+        }
     }
 
     @Published var groqKey: String {
-        didSet { KeychainHelper.save(key: "com.metawhisp.groqKey", value: groqKey) }
+        didSet {
+            KeychainHelper.save(key: "com.metawhisp.groqKey", value: groqKey)
+            textKeysMoved()   // TASK-26
+        }
     }
 
     /// ITER-054 — BYOK Deepgram (optional, any tier). When set, MEETINGS are
@@ -437,7 +475,10 @@ final class AppSettings: ObservableObject {
     /// provider and a thirty-minute-per-request diarization cap the transcriber
     /// slices around.
     @Published var geminiKey: String {
-        didSet { KeychainHelper.save(key: "com.metawhisp.geminiKey", value: geminiKey) }
+        didSet {
+            KeychainHelper.save(key: "com.metawhisp.geminiKey", value: geminiKey)
+            textKeysMoved()   // TASK-26
+        }
     }
 
     @Published var deepgramKey: String {
@@ -447,9 +488,13 @@ final class AppSettings: ObservableObject {
     private init() {
         self.openaiKey = KeychainHelper.load(key: "com.metawhisp.openaiKey") ?? ""
         self.cerebrasKey = KeychainHelper.load(key: "com.metawhisp.cerebrasKey") ?? ""
+        self.anthropicKey = KeychainHelper.load(key: "com.metawhisp.anthropicKey") ?? ""
+        self.openrouterKey = KeychainHelper.load(key: "com.metawhisp.openrouterKey") ?? ""
+        self.aimlapiKey = KeychainHelper.load(key: "com.metawhisp.aimlapiKey") ?? ""
         self.groqKey = KeychainHelper.load(key: "com.metawhisp.groqKey") ?? ""
         self.deepgramKey = KeychainHelper.load(key: "com.metawhisp.deepgramKey") ?? ""
         self.geminiKey = KeychainHelper.load(key: "com.metawhisp.geminiKey") ?? ""
+        textKeysMoved()
     }
 
     /// ITER-087 — the default accent became Mint for new users (owner, 2026-11-25). `@AppStorage` never writes its
@@ -477,21 +522,56 @@ final class AppSettings: ObservableObject {
         if firstTime { TargetIntro.markSeen(defaults) }
     }
 
+    /// The provider the user's own key is for.
+    var ownProvider: LLMProvider { LLMProvider(stored: llmProvider) }
+
+    /// A provider's key. Groq and Gemini share the keys the app holds for transcription and meetings.
+    func apiKey(for provider: LLMProvider) -> String {
+        switch provider {
+        case .openai: openaiKey
+        case .anthropic: anthropicKey
+        case .gemini: geminiKey
+        case .groq: groqKey
+        case .cerebras: cerebrasKey
+        case .openrouter: openrouterKey
+        case .aimlapi: aimlapiKey
+        }
+    }
+
+    func setAPIKey(_ value: String, for provider: LLMProvider) {
+        switch provider {
+        case .openai: openaiKey = value
+        case .anthropic: anthropicKey = value
+        case .gemini: geminiKey = value
+        case .groq: groqKey = value
+        case .cerebras: cerebrasKey = value
+        case .openrouter: openrouterKey = value
+        case .aimlapi: aimlapiKey = value
+        }
+    }
+
     /// The active API key for the selected provider. Settings' key field writes through it, so the provider-to-key
     /// choice lives here once.
     var activeAPIKey: String {
-        get {
-            switch llmProvider {
-            case "cerebras": return cerebrasKey
-            default: return openaiKey
-            }
-        }
-        set {
-            switch llmProvider {
-            case "cerebras": cerebrasKey = newValue
-            default: openaiKey = newValue
-            }
-        }
+        get { apiKey(for: ownProvider) }
+        set { setAPIKey(newValue, for: ownProvider) }
+    }
+
+    /// The model the user picked for a provider, or its default.
+    func model(for provider: LLMProvider) -> String {
+        LLMModelChoices.model(for: provider, in: llmModelsRaw)
+    }
+
+    func setModel(_ model: String, for provider: LLMProvider) {
+        llmModelsRaw = LLMModelChoices.setting(model, for: provider, in: llmModelsRaw)
+    }
+
+    /// TASK-30 — what a request with the user's own key needs: the chosen provider, its key and its model; nil
+    /// without a key for it. Another provider's key never stands in.
+    var ownKeySetup: OwnKeySetup? {
+        let key = activeAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return nil }
+        return OwnKeySetup(provider: ownProvider, key: key, model: model(for: ownProvider))
     }
 
     var modelsDirectory: URL {

@@ -45,6 +45,9 @@ struct ErrandCard: Equatable {
     }
 
     let id: UUID
+    /// The app whose window the errand works in (ITER-084): the card names it where a browser errand's names
+    /// Chrome. Nil for an errand in the browser.
+    let app: String?
     private(set) var tone = Tone.plain
     private(set) var glyph = Glyph.globe
     private(set) var label = ""
@@ -79,14 +82,15 @@ struct ErrandCard: Equatable {
     private var wanted: Int?
     private var handover: ErrandHandover?
 
-    init(id: UUID) {
+    init(id: UUID, app: String? = nil) {
         self.id = id
+        self.app = app
     }
 
     /// The card once `event` is shown.
     @MainActor
     func showing(_ event: ErrandEvent) -> ErrandCard {
-        var next = ErrandCard(id: id)
+        var next = ErrandCard(id: id, app: app)
         next.planTitle = planTitle
         next.wanted = wanted
         next.handover = handover
@@ -166,7 +170,7 @@ struct ErrandCard: Equatable {
         planTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         self.wanted = wanted.flatMap { $0 > 0 ? $0 : nil }
         guard let wanted = self.wanted else {
-            return show(.plain, .globe, "Working", source: Self.background, title: planTitle,
+            return show(.plain, .globe, "Working", source: app ?? Self.background, title: planTitle,
                         buttons: Self.stopButtons)
         }
         let count = min(max(done, 0), wanted)
@@ -309,7 +313,7 @@ struct ErrandCard: Equatable {
             .none
         }
         let source = sheet != nil ? (planTitle.isEmpty ? "Sheet" : "Sheet · \(planTitle)")
-            : handover.map { Self.chrome($0.host) } ?? "Chrome"
+            : handover.map { Self.chrome($0.host) } ?? app ?? "Chrome"
         let open = Button(label: "Open in MetaChat", action: .openInMetaChat, primary: false)
         let buttons = sheet == nil ? [open] : [Button(label: "Open sheet", action: .openSheet, primary: true), open]
         switch outcome.ending {

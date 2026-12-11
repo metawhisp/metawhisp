@@ -133,6 +133,28 @@ final class AgentServiceSwitchTests: XCTestCase {
         XCTAssertEqual(h.link.disconnects, 0)
     }
 
+    /// The plan ended while errands run (TASK-34; Codex, P1): told so, the service stops them as the user's own switch
+    /// does; told while the plan is on, it stops nothing.
+    func testThePlansEndStopsEveryErrand() async throws {
+        let h = AgentServiceHarness()
+        defer { h.cleanUp() }
+        h.link.connect()
+        var plan = true
+        let service = h.makeService(settings: h.settings.gated(by: { plan }))
+        let running = try XCTUnwrap(service.start(goal: "Find 10 jokes", origin: .chat(messageID: UUID())).id)
+        let waiting = try XCTUnwrap(service.start(goal: "Find 5 recipes", origin: .chat(messageID: UUID())).id)
+        let run = await h.runner(for: running)
+        service.turnedOff()
+        XCTAssertTrue(service.isOn)
+        XCTAssertEqual(run?.stops, 0, "the plan is on")
+        plan = false
+        XCTAssertFalse(service.isOn)
+        service.turnedOff()
+        XCTAssertEqual(run?.stops, 1)
+        XCTAssertEqual(h.events(of: running).last, .finished(Self.stopped))
+        XCTAssertEqual(h.events(of: waiting).last, .finished(Self.allStopped))
+    }
+
     /// The app tells its service as Settings → Agent changes — whoever wrote the setting, as for the app's other
     /// switches — and shows the disclosure from the service's own state.
     func testTheAppTellsItsServiceWhenTheAgentSettingsChangeAndShowsTheDisclosure() throws {
@@ -143,6 +165,13 @@ final class AgentServiceSwitchTests: XCTestCase {
         let off = try XCTUnwrap(source.range(of: "if !newAgentOn { Task { @MainActor in AgentService.shared.turnedOff() } }"))
         let way = try XCTUnwrap(source.range(of: "Task { @MainActor in AgentService.shared.wayChanged() }"))
         XCTAssertLessThan(observer.lowerBound, off.lowerBound, "in the settings' observer")
+        // TASK-34 — on is the user's switch and the plan, and the observer hears the plan too.
+        XCTAssertNotNil(source.range(of: "var lastAgentOn = AgentService.shared.isOn"))
+        XCTAssertNotNil(source.range(of: "let newAgentOn = AgentService.shared.isOn"))
+        let plan = try XCTUnwrap(source.range(of: "LicenseService.shared.$isPro.map { _ in () },\n                                          AppSettings"))
+        let merged = try XCTUnwrap(source.range(of: ".merge(with: planOrKey)"))
+        XCTAssertLessThan(plan.lowerBound, merged.lowerBound)
+        XCTAssertLessThan(merged.lowerBound, off.lowerBound)
         XCTAssertLessThan(observer.lowerBound, way.lowerBound)
         XCTAssertNotNil(source.range(of: "AgentDisclosureController(disclosure: AgentService.shared.$disclosure"))
         XCTAssertNotNil(source.range(of: "allow: { AgentService.shared.allow() }"))

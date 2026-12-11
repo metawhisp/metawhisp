@@ -279,9 +279,15 @@ final class ChatService: ObservableObject {
         // MetaWhisp (I-06b, `AgentService.reportedEndings`).
         case .dailyLimit:
             "Stopped: today's browser agent limit is used up. It resets at 00:00 UTC; ask again after that."
+        // TASK-38: on the user's own key the service is their provider — it did not answer, or did not take the
+        // key — and nothing is said of a report.
         case .unavailable:
-            "The errand failed: the agent's service did not answer. A report of the failure goes to MetaWhisp."
-        case .failed, .noPro: "The errand failed."
+            outcome.provider.map { "The errand failed: \($0) did not answer. Ask again later." }
+                ?? "The errand failed: the agent's service did not answer. A report of the failure goes to MetaWhisp."
+        case .noPro:
+            outcome.provider.map { "The errand failed: \($0) did not accept your key. Check the key in Settings." }
+                ?? "The errand failed."
+        case .failed: "The errand failed."
         case .notFinished: Self.notFinishedLine
         }
         return line
@@ -334,7 +340,7 @@ final class ChatService: ObservableObject {
     /// closed, which starts nothing (review of B2, P2-8). An admitted errand
     /// travels with the send.
     private func admitErrand(_ call: ChatToolExecutor.ToolCall, by executor: ChatToolExecutor, origin: ErrandOrigin,
-                             formFillAttempted: Bool,
+                             formFill: ChatToolExecutor.ExecResult?,
                              admissions: inout [String: ChatToolExecutor.ExecResult]) throws -> ChatToolExecutor.ExecResult {
         let key = Self.normalizedGoal(call.args["goal"])
         let usesComputer = call.args["place"] == "here"
@@ -352,8 +358,11 @@ final class ChatService: ObservableObject {
             if !attempt.result.ok || (usesComputer && key == attempt.goal) { return attempt.result }
             return .init(ok: false, summary: "A computer errand already started for this message.", auditId: nil)
         }
-        if usesComputer, formFillAttempted {
+        if usesComputer, formFill?.allowsNativeCorrection == false {
             return .init(ok: false, summary: "This message already requested a form fill.", auditId: nil)
+        }
+        if !usesComputer, formFill?.allowsNativeCorrection == true {
+            return .init(ok: false, summary: "A retry of this request must use the original window.", auditId: nil)
         }
         try Task.checkCancellation()
         if usesComputer, !admissions.isEmpty {
@@ -382,7 +391,7 @@ final class ChatService: ObservableObject {
             return .init(ok: false, summary: "This message already requested a computer errand.", auditId: nil)
         }
         try Task.checkCancellation()
-        let result = await executor.doHere(goal: wordsThisSend, pid: pid) { [weak self] labels in
+        let result = await executor.doHere(goal: wordsThisSend, pid: pid, hereTarget: hereTargetThisSend) { [weak self] labels in
             await self?.hereFacts(labels: labels, proEmail: LicenseService.shared.email) ?? .none
         }
         done = result
@@ -536,9 +545,9 @@ final class ChatService: ObservableObject {
             var pendingPreview: String? = nil
             var nativeToolCall: ChatToolExecutor.ToolCall? = nil
 
-            if LocalLLMService.shared.isReady {
-                // ITER-051 F1.5 — local model first (the Settings toggle
-                // promises on-device chat "instead of Pro proxy / API key").
+            switch textRoute() {
+            case .local:
+                // ITER-051 F1.5 — the local model, when no cloud route is set up.
                 // Text agentic loop: read-only search tools work; mutations
                 // go through the same confirm flow. No native tool_calls.
                 NSLog("[ChatService] Sending via local model (text agentic loop)")
@@ -565,7 +574,7 @@ final class ChatService: ObservableObject {
                 // the text is the model's own reply and is left untouched.
                 aiText = outcome.text
                 nativeToolCall = outcome.pendingMutation
-            } else if let licenseKey = proLicenseKey() {
+            case .pro(let licenseKey):
                 NSLog("[ChatService] Sending via Pro proxy (native tool-use)")
                 // ITER-017 v3 — bounded agentic loop. Read-only tools auto-execute
                 // and feed result back; mutation tools save as pending and exit.
@@ -582,41 +591,32 @@ final class ChatService: ObservableObject {
                 nativeToolCall = outcome.pendingMutation
                 NSLog("[ChatService] loop done rounds=%d text=%d pending=%@",
                       outcome.roundsUsed, aiText.count, nativeToolCall?.tool ?? "—")
-            } else {
-                // Non-Pro: `<tool_call>` regex path with direct LLM SDK.
+            case .ownKey(let setup):
+                // The user's own provider: `<tool_call>` regex path.
                 // ITER-051 F1.10 — wrapped in the shared TEXT agentic loop so
                 // read-only search tools auto-execute and feed back, exactly
                 // like the Pro native loop. Previously any search call here
                 // fell through to validate() → "Unknown tool" although the
                 // system prompt advertised the tools.
-                let apiKey = settings.activeAPIKey
-                // `hasLLMAccess` checked this before the message was saved; it
-                // is only empty now if the access went away since.
-                guard !apiKey.isEmpty else {
-                    lastError = "No API key"
-                    NSLog("[ChatService] send aborted: API key empty on the fallback transport — no reply persisted (source=%@)", source.isVoice ? "voice" : "typed")
-                    NSLog("[ChatService] ❌ send refused: non-Pro path without API key (source=%@)", source.isVoice ? "voice" : "typed")
-                    return .failed("No API key")
-                }
-                let provider = LLMProvider(rawValue: settings.llmProvider) ?? .openai
                 let outcome = try await runTextAgenticLoop(
                     userPrompt: userPrompt,
                     origin: origin,
                     maxRounds: 4,
-                    rules: Self.systemPrompt(canRunErrands:)
+                    rules: Self.textSystemPrompt(canRunErrands:)
                 ) { [llm] request in
-                    try await llm.complete(
-                        system: request.system,
-                        user: request.user,
-                        apiKey: apiKey,
-                        provider: provider
-                    )
+                    try await llm.complete(system: request.system, user: request.user, setup: setup)
                 }
                 // The text loop strips envelopes only when a call was consumed
                 // (Codex round 3, N3-P2-1); when `parseToolCall` returned nil
                 // the text is the model's own reply and is left untouched.
                 aiText = outcome.text
                 nativeToolCall = outcome.pendingMutation
+            case .none:
+                // `hasLLMAccess` checked this before the message was saved; it
+                // is only gone now if the access went away since.
+                lastError = "No API key"
+                NSLog("[ChatService] ❌ send refused: no model to send to (source=%@)", source.isVoice ? "voice" : "typed")
+                return .failed("No API key")
             }
 
             // Admission carries no findings. Both transports leave the answer
@@ -1082,12 +1082,29 @@ final class ChatService: ObservableObject {
     /// with it the model wrote 8 of 9 errand calls as text after a sentence —
     /// and an errand starts only from a call that is the whole answer — without
     /// it 9 of 9 were native calls (live, 2026-10-06). Without a run: as released.
-    /// The transports that read calls from text keep `systemPrompt`.
+    /// The transports that read calls from text send `textSystemPrompt`.
     static func nativeSystemPrompt(canRunErrands: Bool) -> String {
         let rules = systemPrompt(canRunErrands: canRunErrands)
         guard canRunErrands else { return rules }
         return rules.replacingOccurrences(of: textEnvelopeParagraph, with: "")
     }
+
+    /// MetaChat's rules for a cloud model whose calls are read from its text (the user's own provider). The envelope
+    /// paragraph puts a call after a one-line sentence, and a tool that starts at once is a call only when its envelope
+    /// is the whole answer (`ChatToolExecutor.parseToolCall`): live on 2026-12-03 the model wrote the sentence and the
+    /// errand never started. With a run, right after that paragraph, the rules say such a call is the whole reply.
+    /// Without a run: as released.
+    static func textSystemPrompt(canRunErrands: Bool) -> String {
+        let rules = systemPrompt(canRunErrands: canRunErrands)
+        guard canRunErrands else { return rules }
+        return rules.replacingOccurrences(of: textEnvelopeParagraph, with: textEnvelopeParagraph + wholeReplyRule + "\n\n")
+    }
+
+    /// What a call to a tool that starts at once looks like in text, in the parser's terms.
+    private static let wholeReplyRule = ChatToolExecutor.startsAtOnceTools.sorted().joined(separator: " and ")
+        + " start at once, without a confirm. To call one of them, your WHOLE reply is that block and nothing else: no "
+        + "sentence before or after it, not even one saying it has started; the user sees the errand start. A block "
+        + "with text around it is taken as an example, and nothing starts."
 
     /// The paragraph of `<available_tools>` that spells out the text envelope,
     /// as the rules hold it.
@@ -1238,7 +1255,8 @@ final class ChatService: ObservableObject {
     func continueAfterToolExecution(parentMessageId: UUID,
                                     toolCall: ChatToolExecutor.ToolCall,
                                     toolResult: ChatToolExecutor.ExecResult) async {
-        guard let licenseKey = proLicenseKey(),
+        // The user may have picked another provider since the Pro turn asked for the change: then no follow-up is sent.
+        guard case .pro(let licenseKey) = textRoute(),
               let container = modelContainer else { return }
         let ctx = ModelContext(container)
 
@@ -1736,7 +1754,7 @@ final class ChatService: ObservableObject {
         // AUD-051 — when Screen Context is off, stored OCR must NOT be injected
         // into chat prompts. The rows stay in SwiftData but are unused while off,
         // so turning the feature off actually stops sharing past screen content.
-        guard AppSettings.shared.screenContextEnabled else { return [] }
+        guard AppSettings.shared.screenContextOn else { return [] }
         guard let container = modelContainer else { return [] }
         let ctx = ModelContext(container)
         let cutoff = Date().addingTimeInterval(-86400) // 24h
@@ -2314,6 +2332,7 @@ final class ChatService: ObservableObject {
         let (data, response) = try await URLSession.shared.data(for: request)
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
             let bodyStr = String(data: data, encoding: .utf8) ?? ""
+            if let refusal = LLMRequestBody.planRefusal(status: http.statusCode, data: data) { throw ProcessingError.planRefused(refusal) }
             throw ProcessingError.apiError("Chat proxy HTTP \(http.statusCode): \(String(bodyStr.prefix(200)))")
         }
         struct ProResponse: Decodable { let text: String }
@@ -2359,7 +2378,7 @@ final class ChatService: ObservableObject {
         origin: ErrandOrigin,
         maxRounds: Int,
         promptBudget: Int? = nil,
-        rules: (Bool) -> String = ChatService.systemPrompt(canRunErrands:),
+        rules: (Bool) -> String = ChatService.textSystemPrompt(canRunErrands:),
         complete: (TextRequest) async throws -> String
     ) async throws -> AgenticOutcome {
         var exchanges = ""
@@ -2451,7 +2470,7 @@ final class ChatService: ObservableObject {
                     result = .init(ok: false, summary: "The current window is read-only for this answer.", auditId: nil)
                 } else if step == .startsAtOnce {
                     result = call.tool == "doHere" ? try await doHere(by: executor, pid: herePID, once: &here)
-                        : try admitErrand(call, by: executor, origin: origin, formFillAttempted: here != nil,
+                        : try admitErrand(call, by: executor, origin: origin, formFill: here,
                                           admissions: &admissions)
                 } else {
                     result = await readCurrentScreenIfRequested(call, by: executor, allowed: offersScreenRead)
@@ -2626,7 +2645,7 @@ final class ChatService: ObservableObject {
                     result = .init(ok: false, summary: "The current window is read-only for this answer.", auditId: nil)
                 } else if step == .startsAtOnce {
                     result = call.tool == "doHere" ? try await doHere(by: executor, pid: herePID, once: &here)
-                        : try admitErrand(call, by: executor, origin: origin, formFillAttempted: here != nil,
+                        : try admitErrand(call, by: executor, origin: origin, formFill: here,
                                           admissions: &admissions)
                 } else {
                     result = await readCurrentScreenIfRequested(call, by: executor, allowed: offersScreenRead)
@@ -2694,6 +2713,13 @@ final class ChatService: ObservableObject {
         LicenseService.shared.isPro ? LicenseService.shared.licenseKey : nil
     }
 
+    /// TASK-30 — the one route every feature uses, with chat's own Pro seam.
+    private func textRoute() -> TextRoute {
+        let licenseKey = proLicenseKey()
+        return TextRoute.decide(isPro: licenseKey != nil, licenseKey: licenseKey, prefersPro: settings.textUsesPro,
+                                ownKey: settings.ownKeySetup, localReady: LocalLLMService.shared.isReady)
+    }
+
     struct NativeChatResponse {
         let text: String
         let toolCall: ChatToolExecutor.ToolCall?
@@ -2735,6 +2761,7 @@ final class ChatService: ObservableObject {
         let (data, response) = try await URLSession.shared.data(for: request)
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
             let bodyStr = String(data: data, encoding: .utf8) ?? ""
+            if let refusal = LLMRequestBody.planRefusal(status: http.statusCode, data: data) { throw ProcessingError.planRefused(refusal) }
             throw ProcessingError.apiError("Chat-with-tools HTTP \(http.statusCode): \(String(bodyStr.prefix(200)))")
         }
 
@@ -2753,7 +2780,6 @@ final class ChatService: ObservableObject {
     var hasLLMAccess: @MainActor () -> Bool = {
         // ITER-051 F1.5 — the local model is a first-class chat path (text
         // agentic loop; no native tool_calls, read-only tools still work).
-        LLMAccess.hasForChat(apiKey: AppSettings.shared.activeAPIKey, isPro: LicenseService.shared.isPro,
-                             localReady: LocalLLMService.shared.isReady)
+        LLMAccess.hasForChat(route: TextRoute.current())
     }
 }

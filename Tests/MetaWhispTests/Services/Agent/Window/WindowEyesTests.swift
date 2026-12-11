@@ -23,6 +23,144 @@ final class WindowEyesTests: XCTestCase {
         ])
     }
 
+    func testTheNativeTableViewportLeavesBudgetForTheEditor() throws {
+        let rows = Array(0..<1_310)
+        let shown = Array(9..<28)
+        let children = rows + [-1]
+        let retained = try XCTUnwrap(WindowReader.visibleTableChildren(children, rows: rows, visibleRows: shown,
+                                                                       roleProbeBudget: rows.count,
+                                                                       isRow: { rows.contains($0) }))
+        XCTAssertEqual(retained, [.rowBoundary] + shown.map(WindowReader.TableChild.element) + [.rowBoundary, .element(-1)])
+
+        let row = WindowNode(role: "AXRow", children: [text("Title"), text("Excerpt"), text("Date"), text("Folder")])
+        let table = WindowNode(role: "AXTable", children: retained.prefix(WindowReader.maxNodes / 5).map { _ in row },
+                               hasUnobservedRows: true)
+        var panes = [table, text("Current note")]
+        if retained.count * 5 + panes.count + 1 < WindowReader.maxNodes {
+            var editor = field("", value: "Original text")
+            editor.description = nil
+            editor.element = AXUIElementCreateApplication(42_431)
+            panes.append(editor)
+        }
+
+        let observed = WindowEyes.look(window: WindowNode(role: "AXWindow", children: panes), bundleID: "com.example.editor")
+        let editor = try XCTUnwrap(observed.page.elements.first(where: { $0.role == "textbox" }))
+        XCTAssertEqual(editor.name, "Current note")
+        XCTAssertEqual(editor.value, "Original text")
+        XCTAssertNotNil(observed.handles[editor.index])
+        XCTAssertTrue(observed.page.truncated)
+        XCTAssertTrue(observed.page.textCut)
+    }
+
+    private var additionalRows: [String] {
+        (0..<WindowEyes.maxElements).map { "Offscreen row \($0)" }
+    }
+
+    func testVisibleRowsKeepOriginalOrderAndSupplementaryChildren() throws {
+        let children = ["Header", "row 1", "row 2", "Column", "row 3", "row 4", "Footer"] + additionalRows
+        let rows = ["row 1", "row 2", "row 3", "row 4"] + additionalRows
+        let retained = try XCTUnwrap(WindowReader.visibleTableChildren(children, rows: rows, visibleRows: ["row 4", "row 2"],
+                                                                       roleProbeBudget: rows.count,
+                                                                       isRow: { rows.contains($0) }))
+        XCTAssertEqual(retained, [.element("Header"), .rowBoundary, .element("row 2"), .element("Column"),
+                                  .rowBoundary, .element("row 4"), .element("Footer")])
+    }
+
+    func testUnverifiedOmittedRowCannotHideAPasswordLabel() throws {
+        let children = ["Password", "Field", "Visible row"] + additionalRows
+        let rows = ["Password", "Visible row"] + additionalRows
+        let retained = WindowReader.visibleTableChildren(children, rows: rows, visibleRows: ["Visible row"],
+                                                         roleProbeBudget: rows.count, isRow: { $0 != "Password" })
+        XCTAssertNil(retained)
+
+        var editor = field("", value: "Private draft")
+        editor.description = nil
+        editor.element = AXUIElementCreateApplication(42_431)
+        let nodes = ["Password": text("Password"), "Field": editor, "Visible row": WindowNode(role: "AXRow")]
+        let table = WindowNode(role: "AXTable", children: children.compactMap { nodes[$0] })
+        let look = WindowEyes.look(window: WindowNode(role: "AXWindow", children: [table]), bundleID: "com.example.editor")
+        let sensitive = try XCTUnwrap(look.page.elements.first(where: { $0.role == "textbox" }))
+        XCTAssertTrue(sensitive.touchesSecret)
+        XCTAssertNil(sensitive.value)
+        XCTAssertNil(look.handles[sensitive.index])
+    }
+
+    func testARowBoundaryDoesNotAttachAnUnrelatedPasswordLabelToTheEditor() throws {
+        let children = ["Password", "Hidden row", "Field", "Visible row"] + additionalRows
+        let rows = ["Hidden row", "Visible row"] + additionalRows
+        let retained = try XCTUnwrap(WindowReader.visibleTableChildren(children, rows: rows, visibleRows: ["Visible row"],
+                                                                       roleProbeBudget: rows.count,
+                                                                       isRow: { rows.contains($0) }))
+
+        var editor = field("", value: "Ordinary draft")
+        editor.description = nil
+        editor.element = AXUIElementCreateApplication(42_431)
+        let nodes = ["Password": text("Password"), "Field": editor, "Visible row": WindowNode(role: "AXRow")]
+        let table = WindowNode(role: "AXTable", children: retained.compactMap { child in
+            switch child {
+            case .element(let key): return nodes[key]
+            case .rowBoundary: return WindowNode(role: "AXRow")
+            }
+        }, hasUnobservedRows: true)
+        let look = WindowEyes.look(window: WindowNode(role: "AXWindow", children: [table]), bundleID: "com.example.editor")
+        let ordinary = try XCTUnwrap(look.page.elements.first(where: { $0.role == "textbox" }))
+        XCTAssertFalse(ordinary.touchesSecret)
+        XCTAssertEqual(ordinary.value, "Ordinary draft")
+        XCTAssertNotNil(look.handles[ordinary.index])
+    }
+
+    func testAFieldOutsideATableUsesItsOwnPrecedingSibling() throws {
+        let table = WindowNode(role: "AXTable", children: [WindowNode(role: "AXRow")], hasUnobservedRows: true)
+        let label = text("Password")
+        var editor = field("", value: "Draft")
+        editor.description = nil
+        editor.element = AXUIElementCreateApplication(42_431)
+
+        for (beforeEditor, secret) in [([label, table], false), ([table, label], true)] {
+            let window = WindowNode(role: "AXWindow", children: beforeEditor + [editor])
+            let look = WindowEyes.look(window: window, bundleID: "com.example.editor")
+            let observed = try XCTUnwrap(look.page.elements.first(where: { $0.role == "textbox" }))
+            XCTAssertEqual(observed.touchesSecret, secret)
+            XCTAssertEqual(observed.value, secret ? nil : "Draft")
+            XCTAssertEqual(look.handles[observed.index] == nil, secret)
+        }
+    }
+
+    func testAControlMislistedBeforeOtherHiddenRowsPreventsProjection() {
+        let children = ["Button", "Hidden row", "Visible row"] + additionalRows
+        let retained = WindowReader.visibleTableChildren(children, rows: children, visibleRows: ["Visible row"],
+                                                         roleProbeBudget: children.count, isRow: { $0 != "Button" })
+        XCTAssertNil(retained)
+    }
+
+    func testSmallAndUnverifiedTablesKeepAllTheirChildren() {
+        let small = ["Row 1", "Row 2"]
+        let smallProjection = WindowReader.visibleTableChildren(small, rows: small, visibleRows: ["Row 1"], roleProbeBudget: 2) { _ in
+            XCTFail("A small table needs no role probes")
+            return true
+        }
+        XCTAssertNil(smallProjection)
+
+        let rows = small + additionalRows
+        let children = rows + ["Column"]
+        for visible in [[], ["Missing"], ["Row 1", "Row 1"]] {
+            XCTAssertNil(WindowReader.visibleTableChildren(children, rows: rows, visibleRows: visible,
+                                                           roleProbeBudget: rows.count, isRow: { _ in true }))
+        }
+    }
+
+    func testProjectionDoesNotStartWithoutEnoughBudgetForRowRoles() {
+        let rows = Array(0..<501)
+        let visible = rows.filter { $0.isMultiple(of: 2) }
+        var probes = 0
+        let retained = WindowReader.visibleTableChildren(rows, rows: rows, visibleRows: visible, roleProbeBudget: 4) { _ in
+            probes += 1
+            return true
+        }
+        XCTAssertNil(retained)
+        XCTAssertEqual(probes, 0)
+    }
+
     /// A browser window is its page only: never the address bar or the toolbar. The page's address is its own.
     func testABrowsersWindowIsItsPage() {
         let look = WindowEyes.look(window: browser([text("Hi Andrew, could you send the deck?"), button("Reply")]),

@@ -147,7 +147,7 @@ final class TTSService: ObservableObject {
     }
 
     private func fetchCloudTTS(text: String) async throws -> Data {
-        guard let key = LicenseService.shared.licenseKey else {
+        guard let key = LicenseService.shared.aiKey else {
             throw NSError(domain: "TTS", code: 401, userInfo: [NSLocalizedDescriptionKey: "no license key"])
         }
         let url = URL(string: "https://api.metawhisp.com/api/pro/tts")!

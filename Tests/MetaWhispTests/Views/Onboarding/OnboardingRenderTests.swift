@@ -79,39 +79,39 @@ final class OnboardingRenderTests: XCTestCase {
     /// The pair — Continue with Free, Get Pro, as wide as each other — is centred together: Get Pro starts 6 pt right
     /// of the middle.
     func testTheProScreensPairIsCentred() throws {
-        let image = render(container(on: .pro), waitForProHeader: true, name: "4-pro")
+        let image = render(container(on: .pro), waitForPlans: true, name: "4-pro")
         let getPro = try XCTUnwrap(image.choiceCapsule(), "the Get Pro capsule is drawn")
         XCTAssertEqual(getPro.midX, image.width / 2 + 6 + ProScreen.pairWidth / 2, accuracy: 2, "Get Pro, \(getPro)")
     }
 
-    // MARK: - The Pro screen's header
+    // MARK: - The plans screen
 
-    /// A ceiling for the drawn header, not a fixed settle: the main run loop can lag under load.
-    private static let proArrivalTimeout: TimeInterval = 10
+    /// A ceiling for the arrived cards, not a fixed settle: the main run loop can lag under load.
+    private static let plansArrivalTimeout: TimeInterval = 10
 
-    /// Owner 2026-10-25: the billing line and "Included with Pro — no API keys" were filler. Nothing is drawn between
-    /// the price and the tiles: what comes next under the price row is the first row of tiles, 16 pt or more below.
-    func testNothingSitsBetweenThePriceAndTheTiles() throws {
-        let image = render(container(on: .pro), waitForProHeader: true, name: "4-pro-arrived")
-        let bands = image.inkBands(x: 60...660, y: 40...480, background: CGPoint(x: 20, y: 300))
-        XCTAssertGreaterThanOrEqual(bands.count, 3, "the chip, the price row, the tiles: \(bands)")
-        XCTAssertGreaterThanOrEqual(bands[2].lowerBound - bands[1].upperBound, 16, "under the price: \(bands)")
+    /// TASK-26 (owner 2026-12-02): two cards side by side, $5 and $15, as tall as their words, the taller setting
+    /// both. Nothing above them (the old chip and price row are gone); under them only the sign-in line.
+    func testThePlansAreTwoCardsAsTallAsTheirWords() throws {
+        let image = render(container(on: .pro), waitForPlans: true, name: "4-plans")
+        let ground = CGPoint(x: 20, y: 300)
+        let bands = image.inkBands(x: 60...660, y: 40...480, background: ground)
+        XCTAssertEqual(bands.count, 2, "the cards, then the sign-in line: \(bands)")
+        let cards = try XCTUnwrap(bands.first, "\(bands)")
+        XCTAssertLessThanOrEqual(cards.upperBound - cards.lowerBound, 240, "as tall as their words: \(cards)")
+        XCTAssertTrue(image.inkRows(x: 358...362, y: cards, background: ground).isEmpty, "two cards, apart: \(cards)")
+        XCTAssertFalse(image.inkRows(x: 200...202, y: cards, background: ground).isEmpty, "the $5 card")
+        XCTAssertFalse(image.inkRows(x: 520...522, y: cards, background: ground).isEmpty, "the $15 card")
     }
 
-    /// The header arrives (owner 2026-10-25): in the first frame nothing of it is drawn — not the chip, not the price,
-    /// not the saving — while the tiles are; once it has arrived, the chip and the price are there, and the saving in
-    /// its green.
-    func testTheProHeaderArrives() throws {
-        let done = render(container(on: .pro), waitForProHeader: true, name: "4-pro-arrived")
+    /// The cards arrive together, after the screen; the trial's green mark is on the $15 card only.
+    func testTheCardsArriveWithTheTrialOnTheFifteenDollarCard() throws {
+        let done = render(container(on: .pro), waitForPlans: true, name: "4-plans")
         let ground = CGPoint(x: 20, y: 300)
-        let bands = done.inkBands(x: 60...660, y: 40...480, background: ground)
-        XCTAssertGreaterThanOrEqual(bands.count, 3, "\(bands)")
-        let header = 40...(bands[2].lowerBound - 4), tiles = bands[2]
-        XCTAssertGreaterThan(done.greenPixels(x: 60...660, y: header), 200, "the saving, drawn")
-        let first = render(container(on: .pro), settle: 0, name: "4-pro-first-frame")
-        XCTAssertFalse(first.inkRows(x: 60...660, y: tiles, background: ground).isEmpty, "the tiles from the start")
-        XCTAssertEqual(first.inkRows(x: 60...660, y: header, background: ground), [], "the header not yet")
-        XCTAssertEqual(first.greenPixels(x: 60...660, y: header), 0, "nor the saving")
+        let cards = try XCTUnwrap(done.inkBands(x: 60...660, y: 40...480, background: ground).first)
+        XCTAssertGreaterThan(done.greenPixels(x: 370...660, y: cards), 200, "the trial's mark on the $15 card")
+        XCTAssertEqual(done.greenPixels(x: 60...350, y: cards), 0, "none on the $5 card")
+        let first = render(container(on: .pro), settle: 0, name: "4-plans-first-frame")
+        XCTAssertEqual(first.inkRows(x: 60...660, y: cards, background: ground), [], "not in the first frame")
     }
 
     // MARK: - The permission rows and the practice's words
@@ -227,7 +227,7 @@ final class OnboardingRenderTests: XCTestCase {
         _ = render(container(on: .pro), settle: 1.1, name: "4-pro-counting")
         for screen in OnboardingFlow.Screen.allCases {
             let settle: TimeInterval = screen == .welcome ? 3.6 : 0.3
-            _ = render(container(on: screen), appearance: .aqua, settle: settle, waitForProHeader: screen == .pro,
+            _ = render(container(on: screen), appearance: .aqua, settle: settle, waitForPlans: screen == .pro,
                        name: "light-\(screen.rawValue + 1)")
         }
     }
@@ -265,12 +265,12 @@ final class OnboardingRenderTests: XCTestCase {
     }
 
     /// The window's whole frame, title bar and content, drawn at the screen's scale after `settle` seconds of run
-    /// loop — long enough for the welcome's intro to finish when asked. Arrived Pro renders instead poll the same
-    /// window every 0.2 s for the chip, price and green saving, returning the last drawing at the ceiling so the
-    /// assertions still fail if the header never arrives. The appearance is the drawing's own as well as the window's,
+    /// loop — long enough for the welcome's intro to finish when asked. Renders of the arrived plans instead poll the
+    /// same window every 0.2 s for the cards' green trial mark, returning the last drawing at the ceiling so the
+    /// assertions still fail if the cards never arrive. The appearance is the drawing's own as well as the window's,
     /// so the app's colors and SwiftUI's resolve alike.
     private func render(_ view: some View, appearance: NSAppearance.Name = .darkAqua, settle: TimeInterval = 0.3,
-                        waitForProHeader: Bool = false, name: String) -> Rendered {
+                        waitForPlans: Bool = false, name: String) -> Rendered {
         let look = NSAppearance(named: appearance)!
         let app = NSApplication.shared
         let previous = app.appearance
@@ -278,17 +278,15 @@ final class OnboardingRenderTests: XCTestCase {
         defer { app.appearance = previous }
         let window = OnboardingWindowController.makeWindow(rootView: view)
         window.appearance = look
-        if !waitForProHeader { RunLoop.main.run(until: Date().addingTimeInterval(settle)) }
+        if !waitForPlans { RunLoop.main.run(until: Date().addingTimeInterval(settle)) }
         let frame = window.contentView!.superview!
         let rep = frame.bitmapImageRepForCachingDisplay(in: frame.bounds)!
-        let deadline = Date().addingTimeInterval(Self.proArrivalTimeout)
+        let deadline = Date().addingTimeInterval(Self.plansArrivalTimeout)
         while true {
             look.performAsCurrentDrawingAppearance { frame.cacheDisplay(in: frame.bounds, to: rep) }
-            guard waitForProHeader else { break }
+            guard waitForPlans else { break }
             let image = Rendered(rep: rep, points: frame.bounds.size)
-            let bands = image.inkBands(x: 60...660, y: 40...480, background: CGPoint(x: 20, y: 300))
-            if bands.count >= 3,
-               image.greenPixels(x: 60...660, y: 40...(bands[2].lowerBound - 4)) > 200 { break }
+            if image.greenPixels(x: 60...660, y: 40...480) > 200 { break }
             let remaining = deadline.timeIntervalSinceNow
             guard remaining > 0 else { break }
             RunLoop.main.run(until: Date().addingTimeInterval(min(0.2, remaining)))

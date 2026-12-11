@@ -18,7 +18,7 @@ final class ScreenContextService: ObservableObject {
     /// ITER-053.1 — purge fence for the capture path itself: a capture
     /// suspended in ScreenCaptureKit/OCR when the user hits «Delete screen
     /// history» must not resume and persist pre-delete OCR (Codex review).
-    private var captureEpoch = 0
+    private(set) var captureEpoch = 0
 
     /// ITER-053.1 — «Delete screen history» must also wipe the in-session
     /// buffers, or AdviceService keeps feeding "deleted" OCR text into LLM
@@ -34,6 +34,7 @@ final class ScreenContextService: ObservableObject {
         // in history" — the coordinator forgets, so the screen the user is
         // sitting on stays capturable.
         visitCoordinator.invalidateAll()
+        presenceTracker.clear()
         sameWindowProbe.reset()
         lastCommittedToken = 0
         // Codex P0 — a context queued across the purge boundary could still
@@ -42,6 +43,7 @@ final class ScreenContextService: ObservableObject {
         lastAcceptedContextID = nil
         recentVisitByContext.removeAll()
         recentVisitOrder.removeAll()
+        openingContexts.removeAll()
     }
 
     private var monitorTask: Task<Void, Never>?
@@ -61,6 +63,37 @@ final class ScreenContextService: ObservableObject {
     /// OCR, compared against the last one.
     private var sameWindowProbe = SameWindowProbe()
     private let visitClock = ContinuousClock()
+    /// Where the user is, by committed visit. Read by the screen hints to know
+    /// the user stayed in a window, not merely that a screen was saved there.
+    private var presenceTracker = VisitPresenceTracker()
+
+    /// The visit the user is in now and since when without a break, or nil.
+    var presentVisit: VisitPresenceTracker.Presence? {
+        presenceTracker.presence(at: visitClock.now)
+    }
+
+    /// Presence follows the COMMITTED visit: the id a saved screen carries.
+    /// Never renewed without Screen Recording: a probe that failed for lack of
+    /// it reads as "quiet" and commits, and must not bring presence back.
+    private func notePresence() {
+        guard screenRecordingGranted() else { return presenceTracker.clear() }
+        guard let id = visitCoordinator.current?.id else { return }
+        presenceTracker.committed(visitID: id, at: visitClock.now)
+    }
+
+    /// The Mac or its display sleeps and wakes. While either sleeps nobody is
+    /// looking at any window, so no commit renews presence; the first commit
+    /// after the matching wake starts a new stretch.
+    private static let sleepNotifications: [(Notification.Name, asleep: Bool, VisitPresenceTracker.Sleeper)] = [
+        (NSWorkspace.willSleepNotification, true, .system),
+        (NSWorkspace.didWakeNotification, false, .system),
+        (NSWorkspace.screensDidSleepNotification, true, .display),
+        (NSWorkspace.screensDidWakeNotification, false, .display),
+    ]
+    private func sleepChanged(_ sleeper: VisitPresenceTracker.Sleeper, asleep: Bool) {
+        if asleep { presenceTracker.fellAsleep(sleeper) } else { presenceTracker.woke(sleeper) }
+    }
+    private var sleepObservers: [NSObjectProtocol] = []
     /// Interim in-process change token (FNV-1a of the accepted OCR) until the
     /// content-fingerprint iteration. Never comparable across launches.
     private var lastCommittedToken = 0
@@ -105,10 +138,11 @@ final class ScreenContextService: ObservableObject {
     /// the Meet in Dia this detector was reporting.
     private(set) var lastCallSeenAt: Date?
 
-    /// What one detection pass saw. Both passes, the poll and the instant
-    /// app-switch check, report here, so a sighting and a change are recorded
-    /// one way. Returns whether the verdict changed — the caller then logs it
-    /// and fires `onCallContext`.
+    /// What one detection pass saw. Every pass — the poll, the instant
+    /// app-switch check, and the 1-second look that feeds the card while this
+    /// monitor is not running (TASK-37) — reports here, so a sighting and a
+    /// change are recorded one way. Returns whether the verdict changed — the
+    /// caller then logs it and tells the card.
     func noteCallDetection(_ call: String?, at now: Date = Date()) -> Bool {
         if call != nil { lastCallSeenAt = now }
         guard call != lastCallContext else { return false }
@@ -143,6 +177,34 @@ final class ScreenContextService: ObservableObject {
         recentVisitByContext[contextID]
     }
 
+    /// When the visit this row belongs to began — only while that visit is
+    /// still the one on screen. A row of a visit the user has since left has
+    /// no start to count "earlier screens" from, and the answer is nil rather
+    /// than a moment from a window nobody is in.
+    ///
+    /// The row's own timestamp is never earlier than its visit's start: the
+    /// visit is proposed (and its start stamped) before the row is created in
+    /// `persistContext`, so "before this visit" leaves every row of it out.
+    func visitStartedAt(for contextID: UUID) -> Date? {
+        Self.visitStart(ofRowIn: recentVisitByContext[contextID]?.id,
+                        current: visitCoordinator.current)
+    }
+
+    /// The rule `visitStartedAt(for:)` applies, apart so a test can hold it.
+    static func visitStart(ofRowIn rowVisit: UUID?, current: ContextVisit?) -> Date? {
+        guard let current, let rowVisit, current.id == rowVisit else { return nil }
+        return current.startedAt
+    }
+
+    /// Saved rows that OPENED their visit. A later row of the same visit can
+    /// still carry generation 0, so the generation cannot say which row was
+    /// the arrival; the proposal that saved it can.
+    private var openingContexts: Set<UUID> = []
+
+    func opensVisit(_ contextID: UUID) -> Bool {
+        openingContexts.contains(contextID)
+    }
+
     /// FIFO eviction — a burst clear was erasing identities that in-flight
     /// model runs still needed (Codex).
     private func rememberVisit(_ identity: (id: UUID, generation: Int),
@@ -150,7 +212,9 @@ final class ScreenContextService: ObservableObject {
         if recentVisitByContext[contextID] == nil {
             recentVisitOrder.append(contextID)
             if recentVisitOrder.count > 64 {
-                recentVisitByContext.removeValue(forKey: recentVisitOrder.removeFirst())
+                let evicted = recentVisitOrder.removeFirst()
+                recentVisitByContext.removeValue(forKey: evicted)
+                openingContexts.remove(evicted)
             }
         }
         recentVisitByContext[contextID] = identity
@@ -421,6 +485,16 @@ final class ScreenContextService: ObservableObject {
                             await self?.captureIfChanged()
                         }
                     }
+                self.sleepObservers = Self.sleepNotifications.map { name, asleep, sleeper in
+                    NSWorkspace.shared.notificationCenter.addObserver(
+                        forName: name, object: nil, queue: .main
+                    ) { [weak self] _ in
+                        // Applied here, on the main queue, not in a queued
+                        // task: one queued before capture stopped would run
+                        // after the reset and latch a sleep no wake releases.
+                        MainActor.assumeIsolated { self?.sleepChanged(sleeper, asleep: asleep) }
+                    }
+                }
             }
 
             while !Task.isCancelled {
@@ -477,6 +551,8 @@ final class ScreenContextService: ObservableObject {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
             instantAppActivationObserver = nil
         }
+        sleepObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        sleepObservers = []
         isActive = false
         // Codex P0 — strand whatever is mid-await and drop the frame vision
         // could still read: stopping capture stops its products too.
@@ -487,6 +563,7 @@ final class ScreenContextService: ObservableObject {
         // before the pause able to pass the final freshness check (Codex).
         lastAcceptedContextID = nil
         visitCoordinator.invalidateAll()
+        presenceTracker.reset()
         sameWindowProbe.reset()
         lastCommittedToken = 0
         NSLog("[ScreenContext] Monitoring stopped")
@@ -494,8 +571,8 @@ final class ScreenContextService: ObservableObject {
 
     /// ITER-064A.5 — the user's current capture policy. Read per use, never
     /// stored: a stored copy is what let a Settings change be ignored until
-    /// relaunch.
-    private func currentPolicy() -> (blacklist: Set<String>, whitelist: Set<String>?) {
+    /// relaunch. Read by the call card's own look too (TASK-37), so both looks keep one list.
+    func currentPolicy() -> (blacklist: Set<String>, whitelist: Set<String>?) {
         ScreenContextPolicy.effective(
             alwaysExcluded: Self.defaultBlacklist,
             mode: AppSettings.shared.screenContextMode,
@@ -504,11 +581,16 @@ final class ScreenContextService: ObservableObject {
     }
 
     /// Force capture current screen context.
+    /// TASK-26 — a capture under way goes on: not cancelled, the screen still in force, and no stop since it began.
+    func permitsCapture(since epoch: Int, isCancelled: () -> Bool) -> Bool {
+        !isCancelled() && epoch == captureEpoch && AppSettings.shared.screenContextOn
+    }
+
     func captureNow(isCancelled: () -> Bool = { Task.isCancelled }) async -> ScreenContextSnapshot? {
         guard !isCancelled() else { return nil }
         // AUD-023 — respect the master toggle. If the user turned Screen Context
         // off, do NOT capture the screen even for an on-demand voice question.
-        guard AppSettings.shared.screenContextEnabled else {
+        guard AppSettings.shared.screenContextOn else {
             lastCaptureOutcome = .excluded
             return nil
         }
@@ -520,12 +602,15 @@ final class ScreenContextService: ObservableObject {
         // flow's persist to misattribute.
         // The user asked out loud about the window in front of them. That is
         // not ambient capture, so the assistant-window default does not apply.
-        return await captureActiveWindow(
+        // TASK-26 — asked again at every step and at its end: the plan may close the screen meanwhile.
+        let epoch = captureEpoch
+        let snapshot = await captureActiveWindow(
             blacklist: policy.blacklist,
             whitelist: policy.whitelist,
             defaultExcluded: [],
-            isCancelled: isCancelled
+            isCancelled: { !self.permitsCapture(since: epoch, isCancelled: isCancelled) }
         )?.snapshot
+        return permitsCapture(since: epoch, isCancelled: isCancelled) ? snapshot : nil
     }
 
     /// Read only the verified window the user had when they sent the MetaChat question.
@@ -534,7 +619,7 @@ final class ScreenContextService: ObservableObject {
         let epoch = captureEpoch
         func permitsRead() -> Bool {
             guard !Task.isCancelled, !IsSecureEventInputEnabled(), epoch == captureEpoch,
-                  AppSettings.shared.screenContextEnabled, target.stillRuns,
+                  AppSettings.shared.screenContextOn, target.stillRuns,
                   let front = NSWorkspace.shared.frontmostApplication?.processIdentifier,
                   front == target.pid || (front == ProcessInfo.processInfo.processIdentifier && UserWindow.shared.pid == target.pid)
             else { return false }
@@ -582,7 +667,7 @@ final class ScreenContextService: ObservableObject {
 
     nonisolated static func permitsVisualPlayback(in target: WindowTarget) -> Bool {
         let defaults = UserDefaults.standard
-        guard defaults.bool(forKey: "screenContextEnabled"), defaults.bool(forKey: "screenAgentVisualConsent"),
+        guard ScreenAndCalls.screenIsOpenNow, defaults.bool(forKey: "screenContextEnabled"), defaults.bool(forKey: "screenAgentVisualConsent"),
               CGPreflightScreenCaptureAccess(), !IsSecureEventInputEnabled(), target.stillRuns,
               NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid,
               let bundleID = target.bundleID, WindowInventory.mayList(bundleID: bundleID) else { return false }
@@ -603,7 +688,7 @@ final class ScreenContextService: ObservableObject {
         // Codex P0 — settle tasks from the activation observer are fired and
         // forgotten, so they arrive here AFTER stopMonitoring or master-off.
         // Off means off for work in flight too, not just for the next tick.
-        guard isActive, AppSettings.shared.screenContextEnabled else { return }
+        guard isActive, AppSettings.shared.screenContextOn else { return }
         guard !captureInFlight else { return }
         captureInFlight = true
         defer { captureInFlight = false }
@@ -627,6 +712,8 @@ final class ScreenContextService: ObservableObject {
             defaultExcluded: ScreenContextPolicy.assistantWindows
         ) else {
             lastCaptureOutcome = .excluded
+            // The user is in a window we may not read: not present anywhere.
+            presenceTracker.clear()
             logSuppressedCaptureIfNeeded(appName: appName, whitelist: whitelist)
             return
         }
@@ -681,6 +768,9 @@ final class ScreenContextService: ObservableObject {
                   windowID: nil, displayID: nil, contentHash: lastCommittedToken,
                   frame: tickIdentity.frame),
             at: visitClock.now, wallClock: Date())
+        // Another window in front ends the stay in this one now, before (and
+        // whether or not) the new window's capture lands.
+        presenceTracker.observed(tickProposal)
         if case .unchanged = tickProposal {
             // "Unchanged" here means the TITLE has not moved and the last OCR
             // we committed still hashes the same — neither of which notices a
@@ -699,6 +789,7 @@ final class ScreenContextService: ObservableObject {
             case .quiet:
                 visitCoordinator.commit(tickProposal, contentHash: lastCommittedToken,
                                         at: visitClock.now)
+                notePresence()
                 // The window may have been nudged since the visit opened: move
                 // the baseline with it, or a slow drag eventually looks like a
                 // jump.
@@ -724,7 +815,7 @@ final class ScreenContextService: ObservableObject {
             // screenshot/OCR awaits, and a frame captured under permission is
             // not a frame that may be persisted after it was withdrawn.
             guard epoch == captureEpoch, isActive,
-                  AppSettings.shared.screenContextEnabled else { return }
+                  AppSettings.shared.screenContextOn else { return }
             // The in-memory buffers advance only for a frame that actually
             // landed — advice reads `recentContexts`, so a failed save used to
             // still send OCR to a model with no durable source row (Codex).
@@ -768,6 +859,7 @@ final class ScreenContextService: ObservableObject {
                     recentContexts.removeFirst()
                 }
                 visitCoordinator.commit(proposal, contentHash: token, at: visitClock.now)
+                notePresence()
                 lastCommittedToken = token
                 // Stage 2.1-bis (Codex) — the ceiling is spent by a row that
                 // landed, not by the decision to go and get one. This is inside
@@ -927,6 +1019,7 @@ final class ScreenContextService: ObservableObject {
 
         guard CGPreflightScreenCaptureAccess() else {
             lastCaptureOutcome = .permissionDenied
+            presenceTracker.clear()
             NSLog("[ScreenContext] screenshot skipped: %@", lastCaptureOutcome.reasonCode)
             return nil
         }
@@ -1028,6 +1121,7 @@ final class ScreenContextService: ObservableObject {
         // Visit-wiring step 4 — the durable visit row rides the SAME save as
         // the screen row it describes: both land or neither does.
         var visitIdentity: (id: UUID, generation: Int)?
+        var opensVisit = false
         if let visitProposal {
             Self.upsertVisitRecord(
                 proposal: visitProposal,
@@ -1035,7 +1129,10 @@ final class ScreenContextService: ObservableObject {
                 acceptedContextID: record.id,
                 captureState: "captured", token: visitToken, in: ctx)
             switch visitProposal {
-            case .opened(let visit), .changed(let visit):
+            case .opened(let visit):
+                visitIdentity = (visit.id, visit.generation)
+                opensVisit = true
+            case .changed(let visit):
                 visitIdentity = (visit.id, visit.generation)
             case .unchanged:
                 visitIdentity = visitCoordinator.current.map { ($0.id, $0.generation) }
@@ -1058,6 +1155,7 @@ final class ScreenContextService: ObservableObject {
         // (a ghost mapping for a row that never landed, Codex).
         if let visitIdentity {
             rememberVisit(visitIdentity, for: record.id)
+            if opensVisit { openingContexts.insert(record.id) }
         }
         // ITER-067 — the screen the user is on right now, as far as capture
         // knows. Read at the last moment before interrupting, so a comment

@@ -84,6 +84,14 @@ final class CalendarReaderService: ObservableObject {
             at: now, lookback: lookback)
     }
 
+    /// TASK-46 — the meetings a call may be (`CallMeetingMatch`): running now or starting within the early-join window.
+    func occurrencesForCall(maxDuration: TimeInterval = 4 * 3600) -> [CalendarOccurrence] {
+        let now = Date()
+        return candidates(from: now.addingTimeInterval(-maxDuration),
+                          to: now.addingTimeInterval(CallMeetingMatch.earlyJoinWindow))
+            .filter(\.counts).map(\.occurrence)
+    }
+
     /// The occurrences EventKit expands in the window, each with its own start
     /// and end. Empty without calendar access.
     private func candidates(from start: Date, to end: Date) -> [CalendarCandidate] {
@@ -93,7 +101,10 @@ final class CalendarReaderService: ObservableObject {
         return store.events(matching: predicate).compactMap { ev in
             guard let occurrence = CalendarOccurrence(eventID: ev.eventIdentifier, title: ev.title,
                                                       start: ev.startDate, end: ev.endDate,
-                                                      attendees: Self.attendeeNames(ev.attendees)) else { return nil }
+                                                      attendees: Self.attendeeNames(ev.attendees),
+                                                      callRooms: CallIdentity.rooms(inLinks: [ev.url?.absoluteString,
+                                                                                              ev.location, ev.notes]))
+            else { return nil }
             let declined = ev.attendees?.first(where: { $0.isCurrentUser })?.participantStatus == .declined
             return CalendarCandidate(occurrence: occurrence, isAllDay: ev.isAllDay,
                                      isCanceled: ev.status == .canceled, declinedByMe: declined)
@@ -379,24 +390,18 @@ final class CalendarReaderService: ObservableObject {
 
         do {
             let response: String
-            // ITER-051 F1.3 — local model first (free + private), same priority
-            // order as MemoryExtractor. Falls to cloud paths when not loaded.
-            if LocalLLMService.shared.isReady {
+            // TASK-30 — the one route every feature uses.
+            switch TextRoute.current() {
+            case .local:
                 response = try await LocalLLMService.shared.completeBlocking(
                     system: Self.memorySystemPrompt, user: prompt,
                     maxUserChars: 6000, maxTokens: 384)
-            } else if LicenseService.shared.isPro, let licenseKey = LicenseService.shared.licenseKey {
+            case .pro(let licenseKey):
                 response = try await callProProxy(system: Self.memorySystemPrompt, user: prompt, licenseKey: licenseKey)
-            } else {
-                let apiKey = settings.activeAPIKey
-                guard !apiKey.isEmpty else { return 0 }
-                let provider = LLMProvider(rawValue: settings.llmProvider) ?? .openai
-                response = try await llm.complete(
-                    system: Self.memorySystemPrompt,
-                    user: prompt,
-                    apiKey: apiKey,
-                    provider: provider
-                )
+            case .ownKey(let setup):
+                response = try await llm.complete(system: Self.memorySystemPrompt, user: prompt, setup: setup)
+            case .none:
+                return 0
             }
 
             let mems = parseMemories(response)
@@ -567,7 +572,6 @@ final class CalendarReaderService: ObservableObject {
         // ITER-051 F1.3 — the local model is a first-class access path, same
         // as MemoryExtractor/TaskExtractor (the Memories screen already told
         // local-only users these readers work).
-        !settings.activeAPIKey.isEmpty || LicenseService.shared.isPro
-            || LocalLLMService.shared.isReady
+        TextRoute.current() != .none
     }
 }

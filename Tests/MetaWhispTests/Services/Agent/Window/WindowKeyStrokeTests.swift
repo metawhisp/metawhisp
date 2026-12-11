@@ -67,10 +67,31 @@ final class WindowKeyStrokeTests: XCTestCase {
 
     func testMenuShortcutsKeepSystemAndCommitChordsBlocked() throws {
         for chord in ["Cmd+Q", "Cmd+Shift+Q", "Ctrl+Cmd+Q", "Cmd+W", "Cmd+Delete", "Cmd+Backspace",
-                      "Cmd+Option+Escape", "Cmd+Return", "Cmd+V", "Cmd+X", "Cmd+Z", "K"] {
+                      "Cmd+Option+Escape", "Cmd+Return", "Cmd+V", "Cmd+X", "Cmd+Z", "K", "Cmd+S", "Cmd+Shift+S",
+                      "Cmd+Option+S"] {
             XCTAssertFalse(WindowKeyRails.permitsMenuShortcut(try XCTUnwrap(WindowKeyStroke(chord))), chord)
         }
         XCTAssertTrue(WindowKeyRails.permitsMenuShortcut(try XCTUnwrap(WindowKeyStroke("Cmd+F"))))
+    }
+
+    /// Owner, 2026-12-09 (live run J12): saving is the user's unless their words ask it. The words open plain ⌘S
+    /// alone, by the shortcut and by the item bound to it; Save As, Duplicate and every other chord on S stay the user's.
+    func testSaveOpensOnlyByTheWordsAndOnlyOnPlainCommandS() throws {
+        let save = try XCTUnwrap(WindowKeyStroke("Cmd+S"))
+        XCTAssertEqual(WindowKeyRails.commit(of: save), .save)
+        XCTAssertTrue(WindowKeyRails.permitsMenuShortcut(save, allowing: [.save]))
+        XCTAssertFalse(WindowKeyRails.permitsMenuShortcut(save, allowing: [.quit, .close]))
+        for chord in ["Cmd+Shift+S", "Cmd+Option+S", "Ctrl+Cmd+S"] {
+            let key = try XCTUnwrap(WindowKeyStroke(chord))
+            XCTAssertNil(WindowKeyRails.commit(of: key), chord)
+            XCTAssertFalse(WindowKeyRails.permitsMenuShortcut(key, allowing: [.save]), chord)
+        }
+        let item = WindowMenuShortcut(character: "S", virtualKey: nil, modifiers: 0)
+        XCTAssertFalse(WindowMenu.mayChoose(.bound(item), requiredShortcut: nil))
+        XCTAssertTrue(WindowMenu.mayChoose(.bound(item), requiredShortcut: nil, allowing: [.save]))
+        XCTAssertTrue(WindowMenu.mayChoose(.bound(item), requiredShortcut: save, allowing: [.save]))
+        XCTAssertFalse(WindowMenu.mayChoose(.bound(WindowMenuShortcut(character: "S", virtualKey: nil, modifiers: 1)),
+                                            requiredShortcut: nil, allowing: [.save]), "Save As stays the user's")
     }
 
     /// Choosing a menu item by its path is the same act as its key equivalent: an item bound to a key the computer
@@ -79,6 +100,7 @@ final class WindowKeyStrokeTests: XCTestCase {
     func testAMenuItemBoundToACommitKeyIsNotChosenByItsPath() throws {
         let blocked: [(String?, Int?, UInt32)] = [
             ("Q", nil, 0), ("W", nil, 0), ("w", nil, 1), ("W", nil, 2), ("V", nil, 0), ("X", nil, 0), ("Z", nil, 1),
+            ("S", nil, 0), ("s", nil, 1), (nil, kVK_ANSI_S, 2),
             (nil, kVK_ANSI_Q, 0), (nil, kVK_Delete, 0), (nil, kVK_ForwardDelete, 8), (nil, kVK_Return, 0),
             ("\r", nil, 0), ("\u{3}", nil, 0), ("\u{8}", nil, 0), ("\u{7F}", nil, 0), (nil, kVK_Escape, 2),
         ]
@@ -100,6 +122,51 @@ final class WindowKeyStrokeTests: XCTestCase {
         XCTAssertFalse(WindowMenu.mayChoose(.bound(WindowMenuShortcut(character: "G", virtualKey: nil, modifiers: 0)),
                                             requiredShortcut: find))
         XCTAssertFalse(WindowMenu.mayChoose(.unbound, requiredShortcut: find))
+    }
+
+    /// TASK-3.3 — the user's words open exactly their own chord: quit is ⌘Q alone, close is ⌘W or ⇧⌘W. Lock screen,
+    /// log out, close all, force quit, paste, cut, undo, delete and return stay shut whatever the words allow.
+    func testTheUsersWordsOpenOnlyTheirOwnChord() throws {
+        func permits(_ chord: String, _ commits: Set<WindowCommit>) throws -> Bool {
+            WindowKeyRails.permitsMenuShortcut(try XCTUnwrap(WindowKeyStroke(chord)), allowing: commits)
+        }
+        XCTAssertTrue(try permits("Cmd+Q", [.quit]))
+        XCTAssertTrue(try permits("Cmd+W", [.close]))
+        XCTAssertTrue(try permits("Cmd+Shift+W", [.close]))
+        XCTAssertFalse(try permits("Cmd+Q", [.close]))
+        XCTAssertFalse(try permits("Cmd+W", [.quit]))
+        for chord in ["Cmd+Shift+Q", "Ctrl+Cmd+Q", "Cmd+Option+Q", "Cmd+Option+W", "Ctrl+Cmd+W", "Cmd+Option+Escape",
+                      "Cmd+Delete", "Cmd+Backspace", "Cmd+Return", "Cmd+V", "Cmd+X", "Cmd+Z", "Q", "W"] {
+            XCTAssertFalse(try permits(chord, [.quit, .close]), chord)
+        }
+        XCTAssertEqual(WindowKeyRails.commit(of: try XCTUnwrap(WindowKeyStroke("Cmd+Q"))), .quit)
+        XCTAssertEqual(WindowKeyRails.commit(of: try XCTUnwrap(WindowKeyStroke("Cmd+W"))), .close)
+        XCTAssertEqual(WindowKeyRails.commit(of: try XCTUnwrap(WindowKeyStroke("Cmd+Shift+W"))), .close)
+        for chord in ["Cmd+Shift+Q", "Cmd+Option+W", "Cmd+F", "Q"] {
+            XCTAssertNil(WindowKeyRails.commit(of: try XCTUnwrap(WindowKeyStroke(chord))), chord)
+        }
+
+        func chosen(_ character: String?, _ key: Int?, _ modifiers: UInt32, _ commits: Set<WindowCommit>,
+                    required: String? = nil) throws -> Bool {
+            WindowMenu.mayChoose(.bound(WindowMenuShortcut(character: character, virtualKey: key, modifiers: modifiers)),
+                                 requiredShortcut: try required.map { try XCTUnwrap(WindowKeyStroke($0)) }, allowing: commits)
+        }
+        XCTAssertTrue(try chosen("Q", nil, 0, [.quit]))
+        XCTAssertTrue(try chosen(nil, kVK_ANSI_Q, 0, [.quit]))
+        XCTAssertTrue(try chosen("W", nil, 0, [.close]))
+        XCTAssertTrue(try chosen("w", nil, 1, [.close]), "Close Window beside Close Tab")
+        XCTAssertTrue(try chosen("Q", nil, 0, [.quit], required: "Cmd+Q"))
+        XCTAssertFalse(try chosen("Q", nil, 0, [], required: "Cmd+Q"))
+        XCTAssertFalse(try chosen("Q", nil, 0, [.close]))
+        XCTAssertFalse(try chosen("W", nil, 0, [.quit]))
+        // Shift-Q logs out, Option keeps windows or closes all, Control locks, no Command is another key.
+        for modifiers: UInt32 in [1, 2, 4, 8] { XCTAssertFalse(try chosen("Q", nil, modifiers, [.quit, .close]), "Q \(modifiers)") }
+        for modifiers: UInt32 in [2, 4, 8] { XCTAssertFalse(try chosen("W", nil, modifiers, [.quit, .close]), "W \(modifiers)") }
+        for (character, key) in [("V", nil), ("X", nil), ("Z", nil), (nil, kVK_Delete), (nil, kVK_Return)] as [(String?, Int?)] {
+            XCTAssertFalse(try chosen(character, key, 0, [.quit, .close]))
+        }
+        XCTAssertFalse(try chosen(nil, kVK_Escape, 2, [.quit, .close]), "force quit")
+        XCTAssertFalse(WindowMenu.mayChoose(.unreadable, requiredShortcut: nil, allowing: [.quit, .close]))
     }
 
     func testAccessibilityShortcutRequiresTheSameKeyAndModifiers() throws {

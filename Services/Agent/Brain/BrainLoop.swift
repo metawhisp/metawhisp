@@ -121,6 +121,9 @@ final class BrainLoop {
         var keptExtractChars = 10_000
         /// How many times the same action may fail on the same page.
         var repeatsAllowed = 3
+        /// On the computer, how many acts in a row may be refused before the errand ends: it is not getting anywhere,
+        /// and each further try is a paid call (live replay of 2026-12-03: 41 calls to the ceiling).
+        var refusalsInARow = 6
         /// How many times the check may reject the brain's done before the errand ends not finished.
         var judgeRejections = 2
         /// The user asked for a table: the brain's done also gives its columns and rows (`BrainPrompt.tableTool`).
@@ -137,7 +140,8 @@ final class BrainLoop {
     private let settings: Settings
     private let today: String
     private let log: @MainActor (String) -> Void
-    /// Hears what the brain keeps after each step: the answer so far, should the errand be stopped.
+    /// Hears what the brain keeps after each step where that is what it found (`BrainPlace.keepsFindingsInMemory`):
+    /// the answer so far, should the errand be stopped.
     private let kept: @MainActor (String) -> Void
 
     private var history = BrainHistory()
@@ -147,6 +151,8 @@ final class BrainLoop {
     private var lastTyped: (field: ObservedElement, text: String)?
     /// How many times each action failed on each page.
     private var failed: [String: Int] = [:]
+    /// On the computer, the acts refused since the last one that went through.
+    private var refusedInARow = 0
     /// How many times the check rejected the brain's done.
     private var rejected = 0
 
@@ -211,7 +217,7 @@ final class BrainLoop {
             } else if let item = turn.currentPlanItem {
                 plan.move(to: item)
             }
-            if !turn.memory.isEmpty {
+            if !turn.memory.isEmpty, place.keepsFindingsInMemory {
                 outcome.answer = turn.memory
                 kept(turn.memory)
             }
@@ -263,35 +269,52 @@ final class BrainLoop {
                                       results: []))
                     return finish(success ? .done : .notDone, answer: text)
                 }
-                if settings.requirePlaybackProof {
-                    switch action {
-                    case .inspectWindow, .focusWindow, .playVideo, .playVisibleVideo, .wait, .searchPage, .extract:
-                        break
-                    default:
-                        results.append("Not done: use the observed browser window and its playback controls.")
-                        continue
-                    }
-                }
                 // The same action that failed `repeatsAllowed` times on this page is not run again: the brain is told
                 // to try something else (browser-use breaks loops by the same rule, in its prompt and its failures).
                 let tried = "\(look.page.url)|\(action)"
-                if failed[tried, default: 0] >= settings.repeatsAllowed {
-                    results.append("Not done: this exact action already failed \(settings.repeatsAllowed) times on this page; "
-                                   + "it will not be run again. Try a different approach.")
-                    continue
-                }
-                switch action {
-                case .inspectWindow, .wait, .searchPage, .extract, .recall, .notUnderstood: break
-                default: canAskForPlaybackTarget = false
-                }
+                // What the loop itself refuses is a try like a refusal from the hands: logged, and counted toward the
+                // refusals in a row below (live J08 rerun, 2026-12-09: 33 acts refused as not a player's, neither
+                // logged nor counted, ran 41 model calls to the host's ceiling).
+                let refusal: String? = if settings.requirePlaybackProof, !Self.isPlayersAct(action) {
+                    "Not done: use the observed browser window and its playback controls."
+                } else if failed[tried, default: 0] >= settings.repeatsAllowed {
+                    "Not done: this exact action already failed \(settings.repeatsAllowed) times on this page; "
+                        + "it will not be run again. Try a different approach."
+                } else { nil }
                 let before = await hands.address()
-                let result = try await perform(action, on: look.page)
+                let result: Result
+                if let refusal {
+                    result = Result(text: refusal)
+                } else {
+                    switch action {
+                    case .inspectWindow, .wait, .searchPage, .extract, .recall, .notUnderstood: break
+                    default: canAskForPlaybackTarget = false
+                    }
+                    do {
+                        result = try await perform(action, on: look.page)
+                    } catch {
+                        log("[Brain] act \(action.name ?? "none"): the errand ended there")
+                        throw error
+                    }
+                }
+                log("[Brain] act \(action.name ?? "none"): " + Self.actLine(result.text, ended: result.ended,
+                                                                           traced: Self.tracesActs()))
                 if let verified = result.playbackVerified { playbackVerified = verified }
-                if result.text.hasPrefix("Not done") || result.text.hasPrefix("Error") { failed[tried, default: 0] += 1 }
+                let refused = result.text.hasPrefix("Not done") || result.text.hasPrefix("Error")
+                if refused { failed[tried, default: 0] += 1 }
                 results.append(result.text)
                 readState += result.read
                 if result.ended { return finish(.handedOver, answer: result.text) }
-                var changed = action.changesPage || result.changedSurface
+                // On the computer an errand whose tries are refused one after another is not getting anywhere: it
+                // ends, said plainly, before more calls are paid for. An act that only looks and ran is not a try:
+                // whatever it found, it neither adds to the count nor starts it again; one the loop refused is.
+                if case .computer = self.place, refusal != nil || !Self.onlyLooks(action) {
+                    refusedInARow = refused ? refusedInARow + 1 : 0
+                    if refusedInARow >= settings.refusalsInARow {
+                        return finish(.notDone, answer: "I could not do it: my last \(refusedInARow) tries did not go through.")
+                    }
+                }
+                var changed = refusal == nil && (action.changesPage || result.changedSurface)
                 if !changed, result.mayChangePage { changed = await hands.address() != before }
                 if changed, case .computer = self.place { lastTyped = nil }
                 if changed, place < actions.count - 1 {
@@ -353,6 +376,42 @@ final class BrainLoop {
     private static func label(_ element: ObservedElement) -> String {
         let words = element.name.isEmpty ? element.text : element.name
         return "[\(element.index)] \(element.role) \"\(words.prefix(60))\""
+    }
+
+    /// The tester's switch (`defaults write com.metawhisp.app agentStepLog -bool true`): off, an act's line says how
+    /// it went and nothing more.
+    static func tracesActs(in defaults: UserDefaults = .standard) -> Bool { defaults.bool(forKey: "agentStepLog") }
+
+    /// How an act went, for the log: done, not done, or the errand's end — never a done act's own words, which may
+    /// be the page's. With the tester's switch, what the rail said of an act it did not do.
+    static func actLine(_ text: String, ended: Bool, traced: Bool) -> String {
+        let refused = text.hasPrefix("Not done") || text.hasPrefix("Error")
+        guard ended || refused else { return "done" }
+        let kind = ended ? "ended" : "not done"
+        return traced ? "\(kind) — \(text.prefix(240))" : kind
+    }
+
+    /// The acts a player's errand may take: looking at windows and players, and a player's own controls.
+    private static func isPlayersAct(_ action: BrainAction) -> Bool {
+        switch action {
+        case .inspectWindow, .focusWindow, .playVideo, .playVisibleVideo, .wait, .searchPage, .extract: true
+        default: false
+        }
+    }
+
+    /// The acts that, on the computer, only read or wait: they press, type and choose nothing, so their answer —
+    /// found or not found — is what the brain asked to learn, not a try that was refused. Listing a player's labels
+    /// (`play_visible_video` without a label) is one of them; with a label it presses Play. `find_text` and
+    /// `find_elements` are not offered on the computer: asking for one is a try the place did not take. Every action
+    /// is named here, so a new one cannot be added without saying which kind it is.
+    static func onlyLooks(_ action: BrainAction) -> Bool {
+        switch action {
+        case .inspectWindow, .wait, .searchPage, .extract, .recall: true
+        case .playVisibleVideo(let label): label == nil
+        case .navigate, .search, .click, .input, .selectDropdown, .scroll, .sendKeys, .goBack, .switchTab, .closeTab,
+             .findText, .findElements, .done, .openApp, .playVideo, .clarifyPlayback, .focusWindow, .menu, .pressKey,
+             .notUnderstood: false
+        }
     }
 
     /// What the hands made of an action, as its result reads and as the outcome keeps it.

@@ -374,7 +374,7 @@ final class SystemAudioCaptureService: NSObject, ObservableObject, AudioSource {
     /// the Zoom Workplace home window in idle state still fires a 5s
     /// countdown — false positive, user can dismiss. Better than missing
     /// real calls.
-    private static let alwaysCallBundleIDs: [String: String] = [
+    static let alwaysCallBundleIDs: [String: String] = [
         "com.apple.FaceTime": "FaceTime",
         "com.webex.meetingmanager": "Webex",
         "com.webex.meetings": "Webex",
@@ -417,7 +417,7 @@ final class SystemAudioCaptureService: NSObject, ObservableObject, AudioSource {
     /// (format `xxx-yyyy-zzz` — lowercase, 3-{3,4}-3 dashes). Word-boundary match so we catch
     /// both Arc (title == code) AND Chrome (title == `code - Google Chrome - profile`).
     /// The old `^...$` anchoring missed Chrome because of the trailing chrome suffix.
-    private static let meetRoomCodeRegex: NSRegularExpression = {
+    static let meetRoomCodeRegex: NSRegularExpression = {
         // swiftlint:disable:next force_try — literal pattern, cannot fail at runtime.
         try! NSRegularExpression(pattern: #"\b[a-z]{3}-[a-z]{3,4}-[a-z]{3}\b"#)
     }()

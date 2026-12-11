@@ -36,13 +36,15 @@ final class MeetingEngineInUseTests: XCTestCase {
     /// One channel of a meeting in two chunks: 250 s of steady sound, cut near the 150 s mark.
     private let channel = [Float](repeating: 0.1, count: 16_000 * 250)
 
-    /// The coordinator as the app wires it, cloud chosen: `pro` says whether the Pro proxy is there.
+    /// The coordinator as the app wires it, cloud chosen: `pro` says whether the Pro proxy is there — for dictation and,
+    /// since TASK-26 split them, for meeting audio too (Pro here is legacy Pro or $15; the $5 plan's proxy takes no
+    /// meeting audio, CloudLimitFallbackTests).
     private func coordinator(pro: @escaping @MainActor () -> Bool, onDevice: (any TranscriptionEngine)?,
                              cloud: any TranscriptionEngine) -> TranscriptionCoordinator {
         TranscriptionCoordinator(recorder: FakeMicrophone(), whisperEngine: onDevice, textInserter: TextInsertionService(),
                                  soundService: SoundService(enabled: { false }), settings: AppSettings.shared,
                                  voiceQuestions: VoiceQuestionState(), cloudEngine: cloud, openMicrophoneSettings: {},
-                                 proxyAvailable: pro)
+                                 proxyAvailable: pro, meetingProxyAvailable: pro)
     }
 
     /// The chunks a meeting kept in its Recovery folder — in memory: nothing is written.
@@ -228,8 +230,9 @@ final class MeetingEngineInUseTests: XCTestCase {
             .components(separatedBy: "\n")
             .map { raw in raw.range(of: "//").map { String(raw[..<$0.lowerBound]) } ?? raw }
         XCTAssertTrue(code.contains { $0.contains("coordinator.engineSource(waitingAtMost:") }, "one source per meeting")
+        // TASK-26 added the recording's id after the source (`meeting:`), on the next line.
         XCTAssertTrue(code.contains {
-            $0.contains("transcribeMeetingDualStream(mic: micSamples, system: sysSamples, engine: engines)")
+            $0.contains("transcribeMeetingDualStream(mic: micSamples, system: sysSamples, engine: engines,")
         }, "its chunks ask that source")
         for step in ["static func transcribeMeetingDualStream(", "static func transcribeStreamChunked("] {
             let start = try XCTUnwrap(code.firstIndex { $0.contains(step) }, step)

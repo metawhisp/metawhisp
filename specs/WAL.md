@@ -1,3 +1,20 @@
+## Session 2026-12-03 — TASK-38, the agent on the user's own key (feat/agent-own-key, not released)
+
+DONE: route, own-key brain (three wire formats), own-key risk check, honest disclosure and failure lines; details in
+`specs/iterations/PROGRESS.md` → TASK-38.
+TODO: a live run on real keys (owner's word), the form fill on an own key, the full gate; the quit replay's cause
+(TASK-3.11) waits for the release coordinator's rerun with `agentStepLog`.
+
+## Session 2026-12-03 — the agent quits and closes by the user's words; terminals protected (feat/open-agent)
+
+DONE: quit/close part of TASK-3.3 and the TASK-3.11 rail; details in `specs/iterations/PROGRESS.md`.
+TODO: live replay and the full gate (release coordinator); the own-key agent (TASK-38) on release/1.5.2.
+
+## Session 2026-12-02 — TASK-34, the agent on the $15 plan (branch feat/open-agent, not released)
+
+DONE: the agent's gate is the plan, not `ultraPreview`; details in `specs/iterations/PROGRESS.md` → TASK-34.
+TODO: own key for everyone; the full gate, a test build and the release (owner's word), after the TASK-26 server.
+
 ## Session 2026-11-30 → 12-01 — 1.5.0 released (the computer agent, sends off)
 
 DONE: branch `release/1.5.0` (lane-rel150): prompt pins fixed at the source (8690861, 7f27da9); 3 review P1s fixed red
@@ -140,6 +157,11 @@ passed, and Kimi found no actionable issue. The signed client still needs voice 
 The live Chrome playback errand stopped after macOS activated iPhone Simulator. Computer errands can
 make one recovery to the verified window without recent input. They check the original process, window,
 and document before continuing. The regression reproduced the failure and all 74 selected tests passed.
+
+For TASK-3.8, taking the app in front at send prevents an older activation notice from choosing a
+different app. One reread can recover an unavailable starting playback clock in the same window and
+document. Input during either read ends the errand, including when the model planned a second Play.
+The updated binary still needs the authorized Chrome and Safari voice checks.
 
 ## Session 2026-11-26 — ITER-089: the task tracker agents use (branch `claude/inspiring-mirzakhani-1ccbe3`)
 

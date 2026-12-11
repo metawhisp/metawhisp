@@ -107,7 +107,7 @@ final class ErrandCardStack: ObservableObject {
             // Its card was closed: a Sheet that came late does not bring it back.
             return
         } else {
-            let card = ErrandCard(id: update.id).showing(update.event)
+            let card = ErrandCard(id: update.id, app: update.app).showing(update.event)
             next.append(card)
             NSLog("%@ card shown: %@", ErrandRecord.logPrefix(update.id), card.label)
             if card.hasEnded { armClose(update.id) }

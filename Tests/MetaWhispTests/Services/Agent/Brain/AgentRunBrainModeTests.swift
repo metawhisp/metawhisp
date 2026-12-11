@@ -13,6 +13,8 @@ final class AgentRunBrainModeTests: XCTestCase {
         private(set) var states: [String] = []
         /// The tools each step's call offered.
         private(set) var offered: [[CDPValue]] = []
+        /// What the model keeps each step.
+        var memory = "m"
 
         init(_ scripts: [(String) -> String]) { self.scripts = scripts }
 
@@ -21,7 +23,7 @@ final class AgentRunBrainModeTests: XCTestCase {
             states.append(state)
             offered.append(tools)
             let actions = scripts.isEmpty ? #"[{"done": {"text": "stop", "success": false}}]"# : scripts.removeFirst()(state)
-            let arguments = #"{"evaluation_previous_goal": "e", "memory": "m", "next_goal": "n", "action": \#(actions)}"#
+            let arguments = #"{"evaluation_previous_goal": "e", "memory": "\#(memory)", "next_goal": "n", "action": \#(actions)}"#
             return .answered(.init(text: "", toolCalls: [.init(id: "c", name: "AgentOutput", arguments: arguments)],
                                    finishReason: "tool_calls", inputTokens: 10, outputTokens: 10, costUSD: 0))
         }
@@ -162,6 +164,31 @@ final class AgentRunBrainModeTests: XCTestCase {
         XCTAssertNil(plain.sheet)
         XCTAssertNil(untouched.title, "asked for an answer, no Sheet is made")
         XCTAssertEqual(plainBrain.offered.first, [BrainPrompt.tool])
+    }
+
+    /// A browser errand stopped in the middle still answers with what the brain kept so far: on the web its memory
+    /// is what it found (owner decision of 2026-10-19). Only a window errand's memory is the brain's own note
+    /// (TASK-3.12, `AgentRunWindowModeTests`).
+    func testAStoppedBrowserErrandStillAnswersWithWhatTheBrainKept() async throws {
+        let box = Box<AgentRun>()
+        var readAtStop: String?
+        let brain = StateBrain([
+            { _ in #"[{"wait": {"seconds": 0}}]"# },
+            { _ in
+                // Stop is pressed while the second step is asked: the service reads the record's answer now.
+                readAtStop = box.value?.record.answer
+                box.value?.stop()
+                return #"[{"wait": {"seconds": 0}}]"#
+            },
+        ])
+        brain.memory = "Two pick-up slots so far: Monday 9:00 and Tuesday 14:00, on https://site-487.test/"
+        let errand = try run(brain, browser: Browser(), questions: Questions()) { _ in .no }
+        box.value = errand
+        let outcome = await errand.run(report: { _ in })
+        XCTAssertEqual(outcome.ending, .stopped)
+        XCTAssertEqual(readAtStop, brain.memory)
+        XCTAssertEqual(outcome.answer, brain.memory)
+        XCTAssertEqual(ChatService.errandResultText(outcome), "Stopped.\n\n" + brain.memory)
     }
 
     /// Under the send hold, a field's edit Jev calls reversible goes without a Yes — the payment-method list too:

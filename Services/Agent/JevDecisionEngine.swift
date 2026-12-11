@@ -77,6 +77,18 @@ struct JevDecisionEngine: DecisionEngine {
                                                                    within: limit)))
     }
 
+    func computerWrite(_ request: ComputerWriteRequest) async throws -> ComputerWriteAnswer {
+        let questions = try JevQuestions.computerWrite()
+        guard try Self.size(of: request, questions: questions) <= Self.maxStatePlusQuestionBytes else {
+            throw Failure.invalid
+        }
+        let response = try Self.answered(await jev.ask(questions, state: request, within: limit))
+        guard case .noul(let probability)? = response.answers["write_destination"] else {
+            throw Failure.invalidAnswer
+        }
+        return ComputerWriteAnswer(probability: probability, usage: Self.usage(response))
+    }
+
     /// Jev's answer, or the failure the server said (ITER-076 I-05).
     private static func answered(_ outcome: JevEngine.Outcome) throws -> JevResponse {
         switch outcome {
@@ -183,7 +195,7 @@ struct JevDecisionEngine: DecisionEngine {
     /// approved 2026-10-06); tests may turn it off.
     static func step(for request: ChooseRequest, rowContext: Bool = JevQuestions.sendsRowContext) throws -> Step {
         let whole = try built(for: request, rowContext: rowContext)
-        guard try size(of: whole) > maxStatePlusQuestionBytes else { return whole }
+        guard try size(of: whole.state, questions: whole.questions) > maxStatePlusQuestionBytes else { return whole }
         // A page with more controls than Jev's context holds offers fewer
         // (2026-10-08): those on screen first, then in the page's order — as
         // many as fit, found by halving; the page's own operations stay.
@@ -206,7 +218,7 @@ struct JevDecisionEngine: DecisionEngine {
         while low < high {
             let middle = (low + high + 1) / 2
             let step = try keeping(middle)
-            if try size(of: step) <= maxStatePlusQuestionBytes {
+            if try size(of: step.state, questions: step.questions) <= maxStatePlusQuestionBytes {
                 fits = step
                 low = middle
             } else {
@@ -218,11 +230,11 @@ struct JevDecisionEngine: DecisionEngine {
 
     /// The bytes of a step's state with its largest question, as the request
     /// writes them (`JevEngine`).
-    private static func size(of step: Step) throws -> Int {
+    private static func size(of state: some Encodable, questions: JevQuestionSet) throws -> Int {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes, .sortedKeys]
-        let largest = try step.questions.questions.values.map { try encoder.encode($0).count }.max() ?? 0
-        return try encoder.encode(step.state).count + largest
+        let largest = try questions.questions.values.map { try encoder.encode($0).count }.max() ?? 0
+        return try encoder.encode(state).count + largest
     }
 
     /// The step for every candidate given.

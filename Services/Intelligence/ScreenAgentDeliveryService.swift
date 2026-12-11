@@ -332,7 +332,7 @@ final class ScreenAgentDeliveryService {
     /// idempotency check would go inert).
     @discardableResult
     func beginRun(contextID: UUID, trigger: String, deadlineAt: Date,
-                  promptVersion: String = ScreenAgentPrompts.insight.version) -> UUID? {
+                  promptVersion: String = ScreenAgentPrompts.insightHint.version) -> UUID? {
         let context = ModelContext(container)
         // Crash reconciliation, done lazily: a run the process died inside
         // stays "running" forever otherwise — the journal claiming an analysis

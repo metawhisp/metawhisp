@@ -1,5 +1,16 @@
 import Foundation
 
+extension StringProtocol {
+    /// The first `limit` unicode scalars. Every size in the hint request is
+    /// counted this way: one Swift Character can carry any number of combining
+    /// marks ("a" plus 100,000 accents is one Character and 200,000 bytes), so
+    /// a cap counted in Characters bounded nothing. A scalar is at most four
+    /// bytes (Codex, re-review 2).
+    func scalarPrefix(_ limit: Int) -> String {
+        String(String.UnicodeScalarView(unicodeScalars.prefix(limit)))
+    }
+}
+
 /// The user's own open work, put in front of the model instead of hoping it
 /// asks for it.
 ///
@@ -37,11 +48,13 @@ struct InsightContextPack: Equatable {
     var stated: [Entry] = []
     /// Facts the app worked out and the user confirmed.
     var inferred: [Entry] = []
+    /// Earlier screens of the window the user is in, one line each.
+    var pastScreens: [Entry] = []
 
-    var isEmpty: Bool { tasks.isEmpty && stated.isEmpty && inferred.isEmpty }
+    var isEmpty: Bool { tasks.isEmpty && stated.isEmpty && inferred.isEmpty && pastScreens.isEmpty }
 
     /// Every entry, for the evidence allowlist.
-    var allEntries: [Entry] { tasks + stated + inferred }
+    var allEntries: [Entry] { tasks + stated + inferred + pastScreens }
 
     // MARK: - Bounds
 
@@ -59,19 +72,26 @@ struct InsightContextPack: Equatable {
         let squeezed = text
             .replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard squeezed.count > maxEntryChars else { return squeezed }
-        return String(squeezed.prefix(maxEntryChars)) + "…"
+        guard squeezed.unicodeScalars.count > maxEntryChars else { return squeezed }
+        return squeezed.scalarPrefix(maxEntryChars) + "…"
     }
 
     /// Apply the total-character budget, spending it in priority order: open
     /// tasks first (a promise with a deadline outranks a fact about the user),
-    /// then what the user said about themselves, then what the app inferred.
+    /// then what the user said about themselves, then what the app inferred,
+    /// then earlier screens of the window.
+    ///
+    /// The budget is spent on what `promptBlock()` renders: a section's heading
+    /// when its first record goes in, and each record's indent, brackets and
+    /// line break. Counting the entries alone let 15 tasks and 2 facts of 220
+    /// characters render to 4,093 (Codex).
     func bounded() -> InsightContextPack {
         var remaining = Self.maxTotalChars
-        func take(_ entries: [Entry]) -> [Entry] {
+        func take(_ entries: [Entry], heading: String) -> [Entry] {
             var kept: [Entry] = []
             for entry in entries {
-                let cost = entry.text.count + entry.id.count + 4
+                let line = Self.line(entry).unicodeScalars.count + 1
+                let cost = kept.isEmpty ? heading.unicodeScalars.count + 1 + line : line
                 guard cost <= remaining else { break }
                 remaining -= cost
                 kept.append(entry)
@@ -79,9 +99,10 @@ struct InsightContextPack: Equatable {
             return kept
         }
         var packed = InsightContextPack()
-        packed.tasks = take(Array(tasks.prefix(Self.maxTasks)))
-        packed.stated = take(Array(stated.prefix(Self.maxMemories)))
-        packed.inferred = take(Array(inferred.prefix(Self.maxMemories)))
+        packed.tasks = take(Array(tasks.prefix(Self.maxTasks)), heading: Self.tasksHeading)
+        packed.stated = take(Array(stated.prefix(Self.maxMemories)), heading: Self.statedHeading)
+        packed.inferred = take(Array(inferred.prefix(Self.maxMemories)), heading: Self.inferredHeading)
+        packed.pastScreens = take(pastScreens, heading: Self.pastScreensHeading)
         return packed
     }
 
@@ -96,17 +117,29 @@ struct InsightContextPack: Equatable {
         guard !isEmpty else { return "" }
         var lines: [String] = []
         if !tasks.isEmpty {
-            lines.append("OPEN TASKS (the user's own, still not done):")
-            lines.append(contentsOf: tasks.map { "  [\($0.id)] \($0.text)" })
+            lines.append(Self.tasksHeading)
+            lines.append(contentsOf: tasks.map(Self.line))
         }
         if !stated.isEmpty {
-            lines.append("THE USER SAID THIS ABOUT THEMSELVES:")
-            lines.append(contentsOf: stated.map { "  [\($0.id)] \($0.text)" })
+            lines.append(Self.statedHeading)
+            lines.append(contentsOf: stated.map(Self.line))
         }
         if !inferred.isEmpty {
-            lines.append("CONFIRMED FACTS ABOUT THE USER:")
-            lines.append(contentsOf: inferred.map { "  [\($0.id)] \($0.text)" })
+            lines.append(Self.inferredHeading)
+            lines.append(contentsOf: inferred.map(Self.line))
+        }
+        if !pastScreens.isEmpty {
+            lines.append(Self.pastScreensHeading)
+            lines.append(contentsOf: pastScreens.map(Self.line))
         }
         return lines.joined(separator: "\n")
     }
+
+    static let tasksHeading = "OPEN TASKS (the user's own, still not done):"
+    static let statedHeading = "THE USER SAID THIS ABOUT THEMSELVES:"
+    static let inferredHeading = "CONFIRMED FACTS ABOUT THE USER:"
+    static let pastScreensHeading = "EARLIER SCREENS OF THIS WINDOW (from earlier visits, not the screen now):"
+
+    /// One record as the prompt shows it, with the id the model must cite.
+    static func line(_ entry: Entry) -> String { "  [\(entry.id)] \(entry.text)" }
 }

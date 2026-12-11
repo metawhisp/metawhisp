@@ -238,12 +238,18 @@ enum TranscriptionError: LocalizedError {
     case modelNotLoaded
     case noAPIKey
     case transcriptionFailed(String)
+    /// TASK-26 — the plan's cloud dictation is used up until `resetAt`, the paid period's end.
+    case cloudLimit(resetAt: Date)
+    /// TASK-26 — the plan does not open this audio, or its limit is used up: the server's own words.
+    case planRefused(String)
 
     var errorDescription: String? {
         switch self {
         case .modelNotLoaded: "No model loaded. Download a model first."
         case .noAPIKey: "No API key set — add one in Settings, or upgrade to Pro."
         case .transcriptionFailed(let msg): "Transcription failed: \(msg)"
+        case .cloudLimit(let resetAt): TranscriptionCoordinator.cloudDictationPausedLine(until: resetAt)
+        case .planRefused(let words): words
         }
     }
 }

@@ -17,11 +17,17 @@ protocol TranscriptionEngine: AnyObject, Sendable {
     ///   channel rides free so a 1-hour meeting costs 60 min, not 120. Ignored
     ///   by local engines (no billing). Default `true` — dictations bill normally.
     func transcribe(audioSamples: [Float], language: String?, promptWords: [String], countUsage: Bool) async throws -> TranscriptionResult
+    /// TASK-54 — whether a transcription sent now with this `countUsage` comes back with each phrase timed. A meeting
+    /// sends its turns one by one when it does not.
+    func answersWithPhraseTimes(countUsage: Bool) async -> Bool
 }
 
 extension TranscriptionEngine {
     var supportsStreaming: Bool { false }
     var supportsTranslation: Bool { false }
+
+    /// Whisper on this Mac, Groq and the Pro proxy time every phrase.
+    func answersWithPhraseTimes(countUsage: Bool) async -> Bool { true }
 
     /// Convenience — bills usage (countUsage: true). Existing call sites resolve
     /// here; only the meeting system-channel opts out via the 4-arg form.

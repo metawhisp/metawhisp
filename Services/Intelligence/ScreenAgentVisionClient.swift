@@ -75,7 +75,8 @@ final class ScreenAgentVisionClient {
     func analyzeCurrentFrame(
         contextID: UUID,
         visualConsentGranted: @escaping @MainActor () -> Bool,
-        isStillCurrent: @escaping @MainActor () -> Bool
+        isStillCurrent: @escaping @MainActor () -> Bool,
+        requestSent: @MainActor () -> Void = {}
     ) async -> Outcome {
         guard visualConsentGranted(), isStillCurrent(),
               let frame = cache.take(matching: contextID) else { return .notEligible }
@@ -85,6 +86,9 @@ final class ScreenAgentVisionClient {
         // a JPEG of the user's screen — is already at the proxy and on its way
         // to a provider, which is exactly where the user just said it must not
         // go. The upload is cancelled, not merely ignored.
+        // From here the frame leaves the machine: a paid request, counted
+        // whatever comes back.
+        requestSent()
         let work = Task { try await transport.analyze(
             ScreenAgentVisionRequest(contextID: contextID, jpeg: frame.jpeg,
                                      generation: frame.generation,

@@ -42,6 +42,12 @@ final class LiveHintsSessionTests: XCTestCase {
             set { fakes.engine = newValue }
         }
 
+        /// TASK-26 — the recording's id the live passes name.
+        var meetingID: UUID? {
+            get { fakes.meetingID }
+            set { fakes.meetingID = newValue }
+        }
+
         /// How often the advice service hears the meeting.
         var adviceInterval: Duration {
             get { fakes.adviceInterval }
@@ -280,6 +286,44 @@ final class LiveHintsSessionTests: XCTestCase {
         XCTAssertEqual(harness.pro.requests.count, 1, "the shortcut asked nobody")
         XCTAssertTrue(harness.pro.requests.first?.user.contains(MeetingAnswerPrompts.whatShouldISayPrompt) == true,
                       "the words of the user did not answer the question of the new buffer")
+    }
+
+    // MARK: - TASK-26: where a live pass sits in its meeting
+
+    /// The other side's utterance names the recording and its own span, as long as its audio.
+    func testTheOtherSidesUtteranceNamesItsMeetingAndSpan() async {
+        let harness = makeHarness()
+        let meeting = UUID()
+        harness.meetingID = meeting
+        harness.mic.append([Float](repeating: 0, count: 64_000))
+        harness.system.append(LiveCallFixture.audio([.silence(1), .speech(1), .silence(2)]))
+        await harness.session.start()
+        await harness.waitUntil { harness.engine.callCount >= 1 }
+        let call = harness.engine.calls.first
+        XCTAssertEqual(call?.span?.meeting, meeting)
+        if let call, let span = call.span {
+            XCTAssertEqual(span.end - span.start, Double(call.sampleCount) / 16_000, accuracy: 0.001)
+            XCTAssertLessThan(span.start, 2, "in the meeting's first seconds")
+        }
+    }
+
+    /// Codex span review, P2 — after a restart whose new buffer already holds a second, the other side's words are
+    /// placed where the meeting is: eight seconds in, not at the new buffer's zero.
+    func testAfterARestartTheOtherSidesSpanIsOnTheMeetingsTimeline() async {
+        let harness = makeHarness()
+        harness.meetingID = UUID()
+        harness.setAutoOn(false)
+        harness.mic.append([Float](repeating: 0, count: 128_000))
+        harness.system.append(LiveCallFixture.audio([.speech(3), .silence(2)]))
+        await harness.session.start()
+        await harness.waitUntil { harness.engine.callCount >= 1 }
+        harness.system.replaceBuffer(leadingSilence: 0, alreadyHolding: 16_000)
+        await harness.waitUntil { harness.system.reads.contains { $0.from == 0 && $0.count == 16_000 } }
+        harness.system.append(LiveCallFixture.audio([.speech(1), .silence(2)]))
+        await harness.waitUntil { harness.engine.callCount >= 2 }
+        let after = harness.engine.calls.dropFirst().compactMap(\.span)
+        XCTAssertFalse(after.isEmpty)
+        XCTAssertTrue(after.allSatisfy { $0.start >= 7 }, "placed at the new buffer's zero: \(after)")
     }
 
     // MARK: - The answers

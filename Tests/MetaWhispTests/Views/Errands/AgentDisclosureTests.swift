@@ -32,6 +32,25 @@ final class AgentDisclosureTests: XCTestCase {
         XCTAssertEqual(AgentDisclosure.footer, "You can turn the agent off any time in Settings → Agent.")  // 8b-12
     }
 
+    /// TASK-38 — on the user's own key the disclosure names their provider, never MetaWhisp's server or Jev: what is
+    /// sent is the same, and where it goes is the truth. The other rows stay as approved. On the server's route the
+    /// rows are the approved ones.
+    func testOnAnOwnKeyTheDisclosureNamesTheUsersProvider() {
+        for provider in LLMProvider.allCases {
+            let rows = AgentDisclosure.rows(for: .ownKey(OwnKeySetup(provider: provider, key: "k", model: "m")))
+            let name = provider.displayName
+            XCTAssertEqual(rows.map(\.title), ["To \(name), with your own key", "Never leaves your Mac",
+                                               "To MetaWhisp, when an errand fails or gets stuck"], name)
+            XCTAssertEqual(rows.first?.body, "Your request and the pages or windows: their address, text, controls and the "
+                           + "values of ordinary fields. \(name)'s model decides every step, writes what to type, reads them "
+                           + "and checks the result.", name)
+            XCTAssertEqual(Array(rows.dropFirst()), Array(AgentDisclosure.rows.dropFirst(2)), name)
+            XCTAssertFalse(rows.contains { ($0.title + $0.body).contains("Pro server") || ($0.title + $0.body).contains("Jev") }, name)
+        }
+        XCTAssertEqual(AgentDisclosure.rows(for: .server), AgentDisclosure.rows)
+        XCTAssertEqual(AgentDisclosure.rows(for: nil), AgentDisclosure.rows)
+    }
+
     func testSettingsAgentSaysTheApprovedWords() {
         XCTAssertEqual(AgentSetup.tab, "Agent")                                                     // 8b-23
         XCTAssertEqual(MainSettingsView.SettingsTab.allCases.map(\.rawValue),

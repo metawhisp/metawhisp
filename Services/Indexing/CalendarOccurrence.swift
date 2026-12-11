@@ -23,18 +23,22 @@ struct CalendarOccurrence: Equatable {
     /// Display names (or addresses) of the people invited, as the calendar
     /// lists them when the occurrence is read.
     let attendees: [String]
+    /// TASK-46 — the call rooms its url, location and notes link to (`CallIdentity.rooms(inLinks:)`); only the keys
+    /// are kept, on the Mac.
+    let callRooms: Set<String>
 
     /// This occurrence among its series': the series id plus its own start.
     var key: String { "\(eventID)@\(Int(start.timeIntervalSince1970))" }
 
-    /// What the auto-start gate and the back-to-back check are told: the
+    /// What the auto-start gate is told: the
     /// occurrence, not the series. Every day of a daily shares one series id,
     /// and told the series, the gate carried one day's refusal, attempts and
     /// boundary into the next day's meeting (ITER-083).
     var gateEvent: (id: String, title: String) { (id: key, title: title) }
 
     /// nil without an id or dates; an empty title reads "Meeting".
-    init?(eventID: String?, title: String?, start: Date?, end: Date?, attendees: [String] = []) {
+    init?(eventID: String?, title: String?, start: Date?, end: Date?, attendees: [String] = [],
+          callRooms: Set<String> = []) {
         guard let eventID, !eventID.isEmpty, let start, let end else { return nil }
         let trimmed = title?.trimmingCharacters(in: .whitespaces) ?? ""
         self.eventID = eventID
@@ -43,6 +47,7 @@ struct CalendarOccurrence: Equatable {
         self.start = start
         self.end = end
         self.attendees = attendees
+        self.callRooms = callRooms
     }
 }
 

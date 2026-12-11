@@ -125,10 +125,12 @@ final class MemoryExtractor: ObservableObject {
 
         let existing = fetchExistingMemories()
         // ITER-081 — the route is chosen once: the prompt is sized for it and
-        // sent to it.
-        let route = ExtractionRoute.current(localReady: LocalLLMService.shared.isReady,
-                                            isPro: LicenseService.shared.isPro,
-                                            licenseKey: LicenseService.shared.licenseKey)
+        // sent to it. TASK-30 — by the one rule every feature uses.
+        let route = TextRoute.current()
+        guard route != .none else {
+            NSLog("[MemoryExtractor] No model to send to — skipping")
+            return .retryLater
+        }
         let prompt = buildPrompt(fragments: fragments, existing: existing, route: route)
 
         let sourceApp = items.last.flatMap { $0.source } ?? "conversation"
@@ -136,32 +138,23 @@ final class MemoryExtractor: ObservableObject {
 
         do {
             let response: String
-            // ITER-039 — local LLM takes priority when loaded.
-            if route == .local {
+            switch route {
+            case .local:
                 NSLog("[MemoryExtractor] Extracting via local Phi (convo %@, %d fragments)",
                       conversationId.uuidString.prefix(8) as CVarArg, fragments.count)
                 response = try await LocalLLMService.shared.completeBlocking(
                     system: Self.systemPrompt, user: prompt,
                     maxUserChars: 6000, maxTokens: 384   // F1.2 — was default 2000: transcript got cut after dedup context
                 )
-            } else if case .pro(let licenseKey) = route {
+            case .pro(let licenseKey):
                 NSLog("[MemoryExtractor] Extracting via Pro proxy (convo %@, %d fragments, %d chars)",
                       conversationId.uuidString.prefix(8) as CVarArg, fragments.count, totalChars)
                 response = try await callProProxy(system: Self.systemPrompt, user: prompt, licenseKey: licenseKey)
-            } else {
-                let apiKey = settings.activeAPIKey
-                guard !apiKey.isEmpty else {
-                    NSLog("[MemoryExtractor] No API key — skipping")
-                    return .retryLater
-                }
-                let provider = LLMProvider(rawValue: settings.llmProvider) ?? .openai
-                NSLog("[MemoryExtractor] Extracting via %@ API key (convo %@, %d fragments, %d chars)", provider.displayName, conversationId.uuidString.prefix(8) as CVarArg, fragments.count, totalChars)
-                response = try await llm.complete(
-                    system: Self.systemPrompt,
-                    user: prompt,
-                    apiKey: apiKey,
-                    provider: provider
-                )
+            case .ownKey(let setup):
+                NSLog("[MemoryExtractor] Extracting via %@ (convo %@, %d fragments, %d chars)", setup.description, conversationId.uuidString.prefix(8) as CVarArg, fragments.count, totalChars)
+                response = try await llm.complete(system: Self.systemPrompt, user: prompt, setup: setup)
+            case .none:
+                return .retryLater
             }
 
             // F1.7 — nil = garbage/truncated JSON (routine for local models):
@@ -427,11 +420,11 @@ final class MemoryExtractor: ObservableObject {
     /// the budget and the transcript owns the rest (head+tail).
     /// The base of the known-facts share on the cloud routes (30% of it), so
     /// a short conversation's prompt stays what it was. The prompt's ceiling
-    /// is the route's (`ExtractionRoute.unitLimit`, ITER-081).
+    /// is the route's (`TextRoute.unitLimit`, ITER-081).
     private let maxPromptChars = 20_000
 
     /// Internal so `ExtractorPromptCharacterizationTests` can pin the exact text.
-    func buildPrompt(fragments: [String], existing: [UserMemory], route: ExtractionRoute) -> String {
+    func buildPrompt(fragments: [String], existing: [UserMemory], route: TextRoute) -> String {
         var parts: [String] = []
         let localBudget: Int? = route == .local ? route.unitLimit : nil
 
@@ -626,7 +619,7 @@ final class MemoryExtractor: ObservableObject {
     // MARK: - Pro proxy (reuses existing endpoint)
 
     private func callProProxy(system: String, user: String, licenseKey: String) async throws -> String {
-        let request = try ExtractionRoute.proAdviceRequest(system: system, user: user, licenseKey: licenseKey,
+        let request = try TextRoute.proAdviceRequest(system: system, user: user, licenseKey: licenseKey,
                                                            tier: Self.llmTier, serviceId: Self.llmServiceId)
         let (data, response) = try await URLSession.shared.data(for: request)
         if let http = response as? HTTPURLResponse, http.statusCode != 200 { NSLog("[MemoryExtractor] Pro proxy refused — HTTP %d (%@), %d-byte body", http.statusCode, http.statusCode == 401 || http.statusCode == 403 ? "license rejected" : (http.statusCode == 429 ? "rate limited" : (http.statusCode >= 500 ? "proxy or model error" : "bad request")), data.count) }
@@ -641,9 +634,7 @@ final class MemoryExtractor: ObservableObject {
     // MARK: - Access check
 
     private var hasLLMAccess: Bool {
-        !settings.activeAPIKey.isEmpty
-            || LicenseService.shared.isPro
-            || LocalLLMService.shared.isReady
+        TextRoute.current() != .none
     }
 }
 

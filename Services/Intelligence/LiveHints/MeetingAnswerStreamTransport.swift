@@ -26,7 +26,8 @@ struct MeetingAnswerLineResponse: @unchecked Sendable {
 
 /// One owner for terminal events and cancellation across all card routes.
 enum MeetingAnswerStreamTransport {
-    enum WireFormat { case pro, ownKey }
+    /// The server's own stream, or the user's provider's (TASK-30: OpenAI-compatible or Claude's).
+    enum WireFormat: Equatable { case pro, ownKey(LLMProvider.WireFormat) }
 
     @MainActor
     static func make(stopToken: LiveHintsStopToken,
@@ -100,6 +101,17 @@ enum MeetingAnswerStreamTransport {
             let status = source.response.statusCode
             let retryAfter = ProAdviceClient.retryAfterSeconds(source.response)
             guard status == 200 else {
+                // TASK-30 — a provider that answers a wrong key with 400 (Gemini)
+                // says so in the body: read it, so a wrong key is a 401 here too.
+                if status == 400, format != .pro {
+                    var body = ""
+                    while body.count < 4_096, let line = try await next(source, stopToken: stopToken, handle: handle) {
+                        body += line + "\n"
+                    }
+                    let message = LLMProvider.errorMessage(Data(body.utf8)) ?? ""
+                    return MeetingAnswerReply(status: OpenAIService.status(status, message: message),
+                                              retryAfter: retryAfter, text: nil)
+                }
                 return MeetingAnswerReply(status: status, retryAfter: retryAfter, text: nil)
             }
             let isSSE = source.response.value(forHTTPHeaderField: "Content-Type")?
@@ -114,9 +126,8 @@ enum MeetingAnswerStreamTransport {
                 switch format {
                 case .pro:
                     text = object?["text"] as? String
-                case .ownKey:
-                    let choices = object?["choices"] as? [[String: Any]]
-                    text = (choices?.first?["message"] as? [String: Any])?["content"] as? String
+                case .ownKey(let wire):
+                    text = Self.wholeAnswerText(object, wire: wire)
                 }
                 guard let text else {
                     // The Pro JSON adapter preserves HTTP 200 even when text cannot be decoded.
@@ -130,7 +141,7 @@ enum MeetingAnswerStreamTransport {
                 guard line.hasPrefix("data:") else { continue }
                 let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
                 guard !payload.isEmpty else { continue }
-                if format == .ownKey, payload == "[DONE]" {
+                if format == .ownKey(.openAICompatible), payload == "[DONE]" {
                     return MeetingAnswerReply(status: 200, retryAfter: retryAfter, text: nil)
                 }
                 guard let object = try JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any] else {
@@ -139,26 +150,73 @@ enum MeetingAnswerStreamTransport {
                 if object["error"] != nil {
                     return MeetingAnswerReply(status: 500, retryAfter: retryAfter, text: nil)
                 }
-                let text: String?
+                let event: StreamEvent
                 switch format {
                 case .pro:
                     if object["done"] as? Bool == true {
                         return MeetingAnswerReply(status: 200, retryAfter: retryAfter, text: nil)
                     }
-                    text = object["delta"] as? String
-                case .ownKey:
-                    let choices = object["choices"] as? [[String: Any]]
-                    text = (choices?.first?["delta"] as? [String: Any])?["content"] as? String
+                    event = StreamEvent(text: object["delta"] as? String, end: nil)
+                case .ownKey(let wire):
+                    event = Self.streamEvent(object, wire: wire)
                 }
-                if let text, !text.isEmpty {
+                if let text = event.text, !text.isEmpty {
                     try check(stopToken, handle)
                     continuation.yield(.delta(text))
+                }
+                if let end = event.end {
+                    return MeetingAnswerReply(status: end, retryAfter: retryAfter, text: nil)
                 }
             }
             // EOF is not successful completion, even when useful content arrived.
             return MeetingAnswerReply(status: 500, retryAfter: retryAfter, text: nil)
         } onCancel: {
             source.cancel()
+        }
+    }
+
+    /// One event of a provider's stream: text to show, and an end (200 done, 500 failed) when it closes the stream.
+    struct StreamEvent: Equatable {
+        let text: String?
+        let end: Int?
+    }
+
+    /// TASK-30 — an event of the user's provider's stream. OpenAI-compatible: the choice's delta; a finish reason
+    /// ends it (AIMLAPI sends no `[DONE]`; OpenRouter ends a failed stream with `error`). Claude: a text delta;
+    /// `message_stop` ends it, an `error` event fails it.
+    static func streamEvent(_ object: [String: Any], wire: LLMProvider.WireFormat) -> StreamEvent {
+        switch wire {
+        case .openAICompatible:
+            let choice = (object["choices"] as? [[String: Any]])?.first
+            let text = (choice?["delta"] as? [String: Any])?["content"] as? String
+            guard let reason = choice?["finish_reason"] as? String else { return StreamEvent(text: text, end: nil) }
+            return StreamEvent(text: text, end: reason == "error" ? 500 : 200)
+        case .anthropic:
+            switch object["type"] as? String {
+            case "content_block_delta":
+                let delta = object["delta"] as? [String: Any]
+                let text = delta?["type"] as? String == "text_delta" ? delta?["text"] as? String : nil
+                return StreamEvent(text: text, end: nil)
+            case "message_stop":
+                return StreamEvent(text: nil, end: 200)
+            case "error":
+                return StreamEvent(text: nil, end: 500)
+            default:
+                return StreamEvent(text: nil, end: nil)
+            }
+        }
+    }
+
+    /// A whole answer sent where a stream was asked for.
+    static func wholeAnswerText(_ object: [String: Any]?, wire: LLMProvider.WireFormat) -> String? {
+        switch wire {
+        case .openAICompatible:
+            let choices = object?["choices"] as? [[String: Any]]
+            return (choices?.first?["message"] as? [String: Any])?["content"] as? String
+        case .anthropic:
+            let blocks = object?["content"] as? [[String: Any]] ?? []
+            let text = blocks.filter { $0["type"] as? String == "text" }.compactMap { $0["text"] as? String }.joined()
+            return text.isEmpty ? nil : text
         }
     }
 
@@ -203,29 +261,28 @@ extension MeetingAnswerRoute {
 extension OwnKeyAnswerRoute {
     func stream(system: String, user: String, deadlineMs: Int, stopToken: LiveHintsStopToken,
                 handle: LiveHintsRequestHandle) -> AsyncStream<MeetingAnswerStreamEvent> {
+        let chosen = setup()
         guard let lineTransport else {
             let complete = self.complete
-            let key = apiKey()
-            let chosen = provider()
             return MeetingAnswerStreamTransport.wholeText(stopToken: stopToken, handle: handle, keepProviderStatus: true) {
-                try await complete(system, user, key, chosen)
+                guard let chosen else { throw ProcessingError.http(status: 401, message: "No API key") }
+                return try await complete(system, user, chosen)
             }
         }
-        let key = apiKey().trimmingCharacters(in: .whitespacesAndNewlines)
-        let chosen = provider()
+        let reportKey = self.reportKey
         return MeetingAnswerStreamTransport.make(stopToken: stopToken, handle: handle) { continuation in
-            guard !key.isEmpty else { return MeetingAnswerReply(status: 401, retryAfter: nil, text: nil) }
-            var request = URLRequest(url: chosen.endpoint)
-            request.httpMethod = "POST"
-            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            // No key for the chosen provider: nothing is sent, and it reads as the key being refused.
+            guard let chosen else { return MeetingAnswerReply(status: 401, retryAfter: nil, text: nil) }
+            var request = try chosen.provider.chatRequest(system: system, user: user, key: chosen.key,
+                                                          model: chosen.model, stream: true)
             request.timeoutInterval = 30
-            request.httpBody = try JSONSerialization.data(withJSONObject: [
-                "model": chosen.model, "temperature": 0.3, "max_tokens": 4096, "stream": true,
-                "messages": [["role": "system", "content": system], ["role": "user", "content": user]]
-            ])
-            return try await MeetingAnswerStreamTransport.read(request: request, transport: lineTransport, format: .ownKey,
-                                                               stopToken: stopToken, handle: handle, continuation: continuation)
+            let reply = try await MeetingAnswerStreamTransport.read(request: request, transport: lineTransport,
+                                                                    format: .ownKey(chosen.provider.wireFormat),
+                                                                    stopToken: stopToken, handle: handle,
+                                                                    continuation: continuation)
+            if reply.status == 200 { await reportKey(chosen.provider, chosen.key, nil) }
+            if reply.status == 401 { await reportKey(chosen.provider, chosen.key, "The provider refused the key") }
+            return reply
         }
     }
 }

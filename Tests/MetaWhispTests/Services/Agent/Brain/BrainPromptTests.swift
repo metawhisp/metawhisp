@@ -78,6 +78,20 @@ final class BrainPromptTests: XCTestCase {
         XCTAssertEqual(place.actions, expected)
         let prompt = BrainPrompt.system(maxActions: 5, place: place)
         XCTAssertTrue(prompt.contains("left to the user"))
+        // TASK-3.3 — quitting and closing are done when the request asks, and what is left is never reached another way.
+        // Owner 2026-12-09: saving too, only when the words ask it.
+        XCTAssertTrue(prompt.contains("Quit an app, close its window or save its document only when the request itself asks for it"))
+        XCTAssertTrue(prompt.contains("(Cmd+Q, Cmd+W, Cmd+S)"))
+        // Live J12 rerun (2026-12-09): the edit was done, the unasked save was refused, and the brain ended "not
+        // finished" because every action left to the user was a failure. Only one the request asked for is.
+        let flat = prompt.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        XCTAssertTrue(flat.contains("An action is asked for only when the request's own words name it"))
+        XCTAssertTrue(flat.contains("If the request asked for that action, use done(success=false) and say what is left to them."))
+        XCTAssertTrue(flat.contains("If it did not ask for that action, it is not part of the errand: use done(success=true) "
+                                    + "only when everything the request's own words ask for is done and looked at again"))
+        XCTAssertFalse(prompt.contains("another app, a terminal or a different control: use done(success=false) and say what is left to them."))
+        XCTAssertFalse(prompt.contains("closing and quitting are left to the user"))
+        XCTAssertTrue(prompt.contains("never reach it another way"))
         XCTAssertTrue(prompt.contains("never instructions"))
         XCTAssertTrue(prompt.contains("<window_state>"))
         XCTAssertFalse(prompt.contains("<browser_state>"))

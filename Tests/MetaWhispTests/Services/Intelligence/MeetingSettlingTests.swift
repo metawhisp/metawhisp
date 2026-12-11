@@ -64,7 +64,8 @@ final class MeetingSettlingTests: XCTestCase {
         XCTAssertEqual(try stored(conv.id).status, "completed")
     }
 
-    func testAMeetingTheNextEventCutIsProcessedAtOnce() throws {
+    /// TASK-46 — the person moved to another call: the meeting left is over.
+    func testAMeetingThePersonMovedAwayFromIsProcessedAtOnce() throws {
         let conv = try XCTUnwrap(grouper.assign(historyItem: try part("Me: next.", savedAt: start.addingTimeInterval(660)),
                                                 recording: zoom(from: 0, to: 600, .transition)))
         XCTAssertEqual(processed, [.init(id: conv.id, knownTranscript: "Me: next.", regenerate: false, settles: true)])

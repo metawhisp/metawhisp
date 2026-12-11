@@ -13,6 +13,8 @@ struct MainSettingsView: View {
     /// to read `LocalLLMService.shared` without observation, so load state
     /// changes never refreshed the UI).
     @ObservedObject private var localLLM = LocalLLMService.shared
+    /// TASK-30 — what the providers said about the user's own keys.
+    @ObservedObject private var ownKeyHealth = OwnKeyHealth.shared
 
     // Screen Context app picker sheet
     @State private var showAppPicker = false
@@ -53,8 +55,11 @@ struct MainSettingsView: View {
         case agent = "Agent"
         var id: String { rawValue }
 
-        /// The tabs Settings shows (U1): Agent only with the Ultra switch on.
-        static func shown(ultra: Bool) -> [SettingsTab] { ultra ? allCases : allCases.filter { $0 != .agent } }
+        /// The tab Settings opens: Agent chosen, then the plan ended — General.
+        func open(agent: Bool) -> SettingsTab { self == .agent && !agent ? .general : self }
+
+        /// The tabs Settings shows (TASK-34): Agent only on a plan with everything.
+        static func shown(agent: Bool) -> [SettingsTab] { agent ? allCases : allCases.filter { $0 != .agent } }
     }
 
     /// Max width of the content + tab column — native-app pattern (System Settings,
@@ -87,11 +92,19 @@ struct MainSettingsView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .onChange(of: agentIsOpen) { _, open in selectedTab = selectedTab.open(agent: open) }
     }
 
     @State private var pairsBeside = true
     /// The settings area's width from which `twoColumn` pairs stand side by side; one under the other below it.
     private static let pairsBesideFrom: CGFloat = 560
+
+    /// The agent's route as Settings sees it (TASK-38): read from what the view observes, so the tab follows the
+    /// plan, the chosen provider and its key.
+    private var agentRoute: AgentRoute? {
+        AgentRoute.decide(isPro: license.isPro, prefersPro: settings.textUsesPro, ownKey: settings.ownKeySetup)
+    }
+    private var agentIsOpen: Bool { agentRoute != nil }
 
     // MARK: - Tab picker
 
@@ -101,12 +114,12 @@ struct MainSettingsView: View {
             // The row while it fits; a narrower window gets one chip with a menu of the tabs.
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 2) {
-                    ForEach(SettingsTab.shown(ultra: UltraFeatures.isOn())) { tab in
+                    ForEach(SettingsTab.shown(agent: agentIsOpen)) { tab in
                         tabButton(tab)
                     }
                 }
                 .mwSegmentTrack()
-                SegmentMenu(options: SettingsTab.shown(ultra: UltraFeatures.isOn()), selection: $selectedTab) { $0.rawValue }
+                SegmentMenu(options: SettingsTab.shown(agent: agentIsOpen), selection: $selectedTab) { $0.rawValue }
             }
             .frame(maxWidth: contentMaxWidth, alignment: .leading)
             Spacer(minLength: 0)
@@ -248,10 +261,11 @@ struct MainSettingsView: View {
             // Engine picker: On-device / Cloud
             HStack(spacing: MW.sp4) {
                 engineButton("On-device", value: "ondevice", subtitle: "WhisperKit · Metal GPU")
-                engineButton("Cloud", value: "cloud", subtitle: license.isPro ? "Pro · Groq Whisper" : "API · OpenAI or Groq")
+                engineButton("Cloud", value: "cloud", subtitle: license.hasCloudDictation ? "Included · Groq Whisper" : "API · OpenAI or Groq")
             }
             if let note = Self.engineNote(onDeviceStandsInForCloud:
-                                            AppDelegate.shared?.coordinator.onDeviceStandsInForCloud == true) {
+                                            AppDelegate.shared?.coordinator.onDeviceStandsInForCloud == true,
+                                          pausedUntil: AppDelegate.shared?.coordinator.cloudPausedUntil) {
                 Text(note).font(MW.monoSm).foregroundStyle(MW.textMuted)
             }
 
@@ -266,10 +280,10 @@ struct MainSettingsView: View {
                 Text("Runs locally on your Mac via Metal GPU.")
                     .font(MW.monoSm).foregroundStyle(MW.textMuted)
             } else {
-                if license.isPro {
+                if license.hasCloudDictation {
                     HStack(spacing: MW.sp4) {
                         Circle().fill(MW.ok).frame(width: 6, height: 6)
-                        Text("Included with Pro")
+                        Text("Included with your plan")
                             .font(MW.monoSm).foregroundStyle(MW.textMuted)
                     }
                     .padding(.top, MW.sp4)
@@ -282,9 +296,11 @@ struct MainSettingsView: View {
         .mwCard(radius: MW.rMedium, elevation: .raised)
     }
 
-    /// A4 — cloud chosen but out of reach: the one quiet line under the picker. No control is added.
-    static func engineNote(onDeviceStandsInForCloud: Bool) -> String? {
-        onDeviceStandsInForCloud ? "On-device is used until Pro or your own key is set." : nil
+    /// A4 — cloud chosen but out of reach: the one quiet line under the picker. No control is added. TASK-26: the
+    /// plan's cloud dictation used up says when cloud comes back.
+    static func engineNote(onDeviceStandsInForCloud: Bool, pausedUntil: Date? = nil) -> String? {
+        if let pausedUntil { return TranscriptionCoordinator.cloudDictationPausedLine(until: pausedUntil) }
+        return onDeviceStandsInForCloud ? "On-device is used until a plan or your own key is set." : nil
     }
 
     private func engineButton(_ label: String, value: String, subtitle: String) -> some View {
@@ -674,7 +690,7 @@ struct MainSettingsView: View {
             .disabled(!license.isPro)
 
             if !license.isPro {
-                Text("Upgrade to Pro to customize text style.")
+                Text("Text style is part of the \(PlanFacts.full.price) plan.")
                     .font(MW.monoSm).foregroundStyle(MW.textMuted)
             }
         }
@@ -685,14 +701,14 @@ struct MainSettingsView: View {
 
     // MARK: - Account
 
-    /// D6 — Free: Get Pro opens the site's account page (sign in or create the account, then the plans); the
-    /// link is shown when the browser does not open.
-    private var getProButton: some View {
+    /// D6 / TASK-26 — Free, or $5 moving up: the button opens the site's account page (sign in or create the
+    /// account, then the plans); the link is shown when the browser does not open.
+    private func getProButton(_ title: String = "Choose a plan", _ note: String = "\(PlanFacts.transcription.price) or \(PlanFacts.full.price) a month") -> some View {
         HStack(spacing: MW.sp8) {
             Button {
                 accountLinkShown = !AccountPage.open()
             } label: {
-                Text("Get Pro")
+                Text(title)
                     .font(MW.mono)
                     .foregroundStyle(MW.onAccent)
                     .padding(.horizontal, MW.sp16)
@@ -700,7 +716,7 @@ struct MainSettingsView: View {
                     .background(Capsule(style: .continuous).fill(MW.ok))
             }
             .buttonStyle(.plain)
-            Text("$30 a year").font(MW.monoSm).foregroundStyle(MW.textMuted)
+            Text(note).font(MW.monoSm).foregroundStyle(MW.textMuted)
         }
     }
 
@@ -708,8 +724,8 @@ struct MainSettingsView: View {
         VStack(alignment: .leading, spacing: MW.sp8) {
             Text("ACCOUNT").blocksLabel()
 
-            if license.isPro {
-                // Signed in + Pro
+            if license.hasCloudDictation {
+                // Signed in, on a paid plan (TASK-26: $5, $15 or legacy Pro)
                 HStack(spacing: MW.sp8) {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: MW.sp4) {
@@ -717,20 +733,25 @@ struct MainSettingsView: View {
                                 .font(MW.mono)
                                 .foregroundStyle(MW.textPrimary)
                                 .lineLimit(1)
-                            Text("PRO")
+                            Text(PlanFacts.pip(license.licensePlan, trial: license.isTrial).uppercased())
                                 .font(.system(size: 8, weight: .bold, design: .monospaced))
                                 .foregroundStyle(MW.onAccent)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background(MW.ok)
                         }
-                        // A2 — the billing period from the session answer; none known, no line.
-                        if let plan = LicenseService.planLabel(interval: license.billingInterval) {
+                        // TASK-26 — the plan by name; legacy Pro keeps its billing period (A2), none known, no line.
+                        if license.licensePlan != .legacy {
+                            Text(PlanFacts.label(license.licensePlan, trial: license.isTrial)).font(MW.monoSm).foregroundStyle(MW.textMuted)
+                        } else if let plan = LicenseService.planLabel(interval: license.billingInterval) {
                             Text(plan).font(MW.monoSm).foregroundStyle(MW.textMuted)
                         }
                         if let date = license.renewalDate {
                             let formatter = { () -> DateFormatter in let f = DateFormatter(); f.dateStyle = .medium; return f }()
-                            if license.cancelAtPeriodEnd {
+                            if license.isTrial && !license.cancelAtPeriodEnd {
+                                Text("Trial ends \(formatter.string(from: date)) · then \(PlanFacts.full.price) a month")
+                                    .font(MW.monoSm).foregroundStyle(MW.textMuted)
+                            } else if license.cancelAtPeriodEnd {
                                 Text("Expires \(formatter.string(from: date))")
                                     .font(MW.monoSm).foregroundStyle(MW.recording)
                             } else {
@@ -747,6 +768,9 @@ struct MainSettingsView: View {
                     .foregroundStyle(MW.textMuted)
                     .buttonStyle(.plain)
                 }
+                if license.licensePlan == .transcription {
+                    getProButton("Get \(PlanFacts.full.price)", "meetings, AI and everything else").padding(.top, MW.sp4)
+                }
             } else if let email = license.email {
                 // Signed in but no Pro
                 VStack(alignment: .leading, spacing: MW.sp4) {
@@ -754,7 +778,7 @@ struct MainSettingsView: View {
                     Text("Free plan")
                         .font(MW.monoSm).foregroundStyle(MW.textMuted)
 
-                    getProButton.padding(.top, MW.sp4)
+                    getProButton().padding(.top, MW.sp4)
 
                     Button("Sign out") { license.signOut() }
                         .font(MW.monoSm).foregroundStyle(MW.textMuted).buttonStyle(.plain)
@@ -764,7 +788,7 @@ struct MainSettingsView: View {
                 VStack(alignment: .leading, spacing: MW.sp4) {
                     Text("Free plan")
                         .font(MW.monoSm).foregroundStyle(MW.textMuted)
-                    getProButton.padding(.top, MW.sp4)
+                    getProButton().padding(.top, MW.sp4)
                     // In Settings' own type, as "Show onboarding" below it — the onboarding's link is set in SF Pro.
                     Button { accountLinkShown = !AccountPage.open() } label: {
                         Text("Already have Pro? Sign in").font(MW.monoSm).foregroundStyle(MW.textSecondary)
@@ -796,27 +820,21 @@ struct MainSettingsView: View {
             }
             .buttonStyle(.plain)
 
-            // ITER-056 — meeting-minutes meter. Meetings-only quota; dictations
-            // never blocked. Fetched from the worker on section appear.
-            if license.isPro, let u = license.usage {
+            // TASK-26 — this period's counts, as the server keeps them (PlanFacts.countLines), and when they start again.
+            // Fetched from the worker on section appear.
+            if license.hasCloudDictation, let u = license.usage, !PlanFacts.countLines(u).isEmpty {
                 GlassDivider()
                 HStack {
-                    Text("MEETING MINUTES").blocksLabel()
+                    Text("THIS PERIOD").blocksLabel()
                     Spacer()
-                    Text("\(Int(u.balance)) of \(Int(u.limit)) left\(resetDaySuffix(u.periodStart))")
-                        .font(MW.monoSm).foregroundStyle(MW.textSecondary)
-                }
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        RoundedRectangle(cornerRadius: 4).fill(MW.border)
-                        RoundedRectangle(cornerRadius: 4)
-                            .fill(u.balance / max(u.limit, 1) < 0.1 ? MW.processing : MW.ok)
-                            .frame(width: geo.size.width * min(1, max(0, u.balance / max(u.limit, 1))))
+                    if let end = u.periodEnd {
+                        Text("resets \(end.formatted(.dateTime.month(.abbreviated).day()))")
+                            .font(MW.monoSm).foregroundStyle(MW.textMuted)
                     }
                 }
-                .frame(height: 7)
-                Text("Only meetings consume minutes. Voice dictations are never blocked.")
-                    .font(MW.monoSm).foregroundStyle(MW.textMuted)
+                ForEach(PlanFacts.countLines(u), id: \.self) { line in
+                    Text(line).font(MW.monoSm).foregroundStyle(MW.textSecondary)
+                }
             }
 
             // ITER-056 — GitHub star promo (3-stage lifecycle, see GitHubStarPromo).
@@ -857,20 +875,6 @@ struct MainSettingsView: View {
         // Codex review — id-bound so signing in WHILE Settings is open
         // re-fetches (a bare .task runs once per view identity).
         .task(id: license.licenseKey) { await license.fetchUsage() }
-    }
-
-    /// «· resets on the 25th» from the worker's period_start (day-of-month).
-    private func resetDaySuffix(_ periodStart: String?) -> String {
-        guard let p = periodStart, p.count >= 10,
-              let day = Int(p.suffix(2)) else { return "" }
-        let suffix: String
-        switch day % 10 {
-        case 1 where day != 11: suffix = "st"
-        case 2 where day != 12: suffix = "nd"
-        case 3 where day != 13: suffix = "rd"
-        default: suffix = "th"
-        }
-        return " · resets on the \(day)\(suffix)"
     }
 
     // MARK: - Hotkeys
@@ -1274,58 +1278,106 @@ struct MainSettingsView: View {
         VStack(alignment: .leading, spacing: MW.sp8) {
             Text("CLOUD LLM").blocksLabel()
 
-            if license.isPro {
-                HStack(spacing: MW.sp4) {
-                    Circle().fill(MW.ok).frame(width: 6, height: 6)
-                    Text("Included with Pro (Cerebras Qwen 3 235B)")
-                        .font(MW.monoSm).foregroundStyle(MW.textMuted)
+            // TASK-30 — where text goes: MetaWhisp Pro (only for Pro users) or the
+            // user's own provider. The one route every feature reads (`TextRoute`).
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: MW.sp4), count: 4),
+                      spacing: MW.sp4) {
+                if license.isPro {
+                    choiceButton("MetaWhisp Pro", isActive: textGoesToPro) {
+                        settings.textUsesPro = true
+                    }
                 }
-            }
-
-            // Provider selector — always visible
-            HStack(spacing: MW.sp4) {
                 ForEach(LLMProvider.allCases) { prov in
-                    providerButton(prov)
+                    choiceButton(prov.displayName,
+                                 isActive: !textGoesToPro && settings.ownProvider == prov) {
+                        settings.llmProvider = prov.rawValue
+                        settings.textUsesPro = false
+                    }
                 }
             }
 
-            // API key field for active provider; switching provider starts a fresh draft.
-            APIKeyField("\(activeProviderName) API Key", key: \.activeAPIKey)
-                .id(settings.llmProvider)
-
-            Text(cloudFooter)
-                .font(MW.monoSm).foregroundStyle(MW.textMuted)
+            if textGoesToPro {
+                Text("Text goes to the MetaWhisp server.")
+                    .font(MW.monoSm).foregroundStyle(MW.textMuted)
+            } else {
+                // API key field for active provider; switching provider starts a fresh draft.
+                APIKeyField("\(settings.ownProvider.displayName) API Key", key: \.activeAPIKey, refused: ownKeyRefused)
+                    .id(settings.llmProvider)
+                ownKeyStatusLine
+                if !settings.activeAPIKey.isEmpty {
+                    OwnModelPicker(provider: settings.ownProvider)
+                        .id(settings.llmProvider)
+                }
+                Text(cloudFooter)
+                    .font(MW.monoSm).foregroundStyle(MW.textMuted)
+            }
         }
         .padding(MW.sp16)
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .mwCard(radius: MW.rMedium, elevation: .raised)
+        // TASK-30 — a key is checked when it is saved, and when Settings opens on
+        // a provider whose key was not checked yet (its model list loads with it).
+        .task(id: ownKeyCheckID) { checkOwnKeyIfNeeded() }
     }
 
-    private func providerButton(_ prov: LLMProvider) -> some View {
-        let isActive = settings.llmProvider == prov.rawValue
-        return VStack(spacing: 2) {
-            Text(prov.displayName)
-                .font(MW.mono)
-                .foregroundStyle(isActive ? MW.textPrimary : MW.textMuted)
-            Text(prov.subtitle)
-                .font(.system(size: 8, design: .monospaced))
-                .foregroundStyle(MW.textMuted)
-                .lineLimit(1)
+    private var ownKeyRefused: Bool {
+        if case .rejected = ownKeyHealth.state(for: settings.ownProvider, key: settings.activeAPIKey) { return true }
+        return false
+    }
+
+    /// A Pro user's text goes to the MetaWhisp server while Pro is chosen.
+    private var textGoesToPro: Bool { license.isPro && settings.textUsesPro }
+
+    /// Changes whenever the provider, its key or its being the chosen route does.
+    private var ownKeyCheckID: String {
+        Self.ownKeyCheckID(provider: settings.llmProvider, key: settings.activeAPIKey, inUse: !textGoesToPro)
+    }
+
+    nonisolated static func ownKeyCheckID(provider: String, key: String, inUse: Bool) -> String {
+        provider + ":" + String(key.hashValue) + ":" + String(inUse)
+    }
+
+    private func checkOwnKeyIfNeeded() {
+        guard !textGoesToPro, !settings.activeAPIKey.isEmpty else { return }
+        ownKeyHealth.checkIfNeeded(settings.ownProvider, key: settings.activeAPIKey)
+    }
+
+    /// One line about the chosen provider's key: being checked, refused, or not reachable. Nothing when it is fine.
+    @ViewBuilder
+    private var ownKeyStatusLine: some View {
+        let provider = settings.ownProvider
+        switch ownKeyHealth.state(for: provider, key: settings.activeAPIKey) {
+        case .checking:
+            Text("Checking the key…").font(MW.monoSm).foregroundStyle(MW.textMuted)
+        case .rejected:
+            Text("\(provider.displayName) did not accept this key. Paste a new one.")
+                .font(MW.monoSm).foregroundStyle(MW.recording)
+                .fixedSize(horizontal: false, vertical: true)
+        case .unreachable(let message):
+            Text("Could not check the key with \(provider.displayName): \(message)")
+                .font(MW.monoSm).foregroundStyle(MW.textMuted).lineLimit(2)
+        case .unchecked, .accepted:
+            EmptyView()
         }
-        .padding(.horizontal, MW.sp8)
-        .padding(.vertical, MW.sp4)
-        .frame(maxWidth: .infinity)
-        .mwSelectable(isActive, radius: MW.rSmall, resting: .surface)
-        .contentShape(Rectangle())
-        .onTapGesture { settings.llmProvider = prov.rawValue }
     }
 
-    private var activeProviderName: String {
-        (LLMProvider(rawValue: settings.llmProvider) ?? .openai).displayName
+    /// One provider choice. Every choice is the same size: a caption under one of them made it taller than the rest
+    /// (owner, 2026-12-03).
+    private func choiceButton(_ title: String, isActive: Bool, action: @escaping () -> Void) -> some View {
+        Text(title)
+            .font(MW.mono)
+            .foregroundStyle(isActive ? MW.textPrimary : MW.textMuted)
+            .lineLimit(1)
+            .padding(.horizontal, MW.sp8)
+            .padding(.vertical, MW.sp4)
+            .frame(maxWidth: .infinity)
+            .mwSelectable(isActive, radius: MW.rSmall, resting: .surface)
+            .contentShape(Rectangle())
+            .onTapGesture(perform: action)
     }
 
     private var cloudFooter: String {
-        let prov = (LLMProvider(rawValue: settings.llmProvider) ?? .openai).displayName
+        let prov = settings.ownProvider.displayName
         let needsKey = ProcessingMode(rawValue: settings.processingMode)?.needsAPIKey == true
         return needsKey
             ? "Required for Structured mode and translation (Right \u{2325})."
@@ -1339,7 +1391,8 @@ struct MainSettingsView: View {
     private var meetingSection: some View {
         VStack(alignment: .leading, spacing: MW.sp10) {
             toggleRow("Meeting Recording", isOn: $settings.meetingRecordingEnabled)
-            if settings.meetingRecordingEnabled {
+            if settings.meetingRecordingEnabled && !ScreenAndCalls.callsAreOpen { closedNote(ScreenAndCalls.callsClosed) }
+            if settings.meetingsOn {
                 Text("Records system audio from Zoom, Meet, Teams.")
                     .font(MW.monoSm).foregroundStyle(MW.textMuted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1528,7 +1581,7 @@ struct MainSettingsView: View {
                 Text("Stops the interruptions without turning the feature off — held comments still collect in the Inbox.")
                     .font(MW.monoSm).foregroundStyle(MW.textMuted)
                     .fixedSize(horizontal: false, vertical: true)
-                if !settings.screenContextEnabled {
+                if !settings.screenContextOn {
                     Text("⚠️ Requires Screen Context — turn that on above.")
                         .font(MW.monoSm).foregroundStyle(.orange.opacity(0.85))
                 }
@@ -1565,10 +1618,17 @@ struct MainSettingsView: View {
         .mwCard(radius: MW.rMedium, elevation: .raised)
     }
 
+    /// TASK-26 — a switch the $5 plan does not have in force: the one quiet line under it.
+    private func closedNote(_ line: String) -> some View {
+        Text(line).font(MW.monoSm).foregroundStyle(MW.textMuted)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
     private var screenContextSection: some View {
         VStack(alignment: .leading, spacing: MW.sp10) {
             toggleRow("Screen Context", isOn: $settings.screenContextEnabled)
-            if settings.screenContextEnabled {
+            if settings.screenContextEnabled && !ScreenAndCalls.screenIsOpen { closedNote(ScreenAndCalls.screenClosed) }
+            if settings.screenContextOn {
                 Text("OCR via Apple Vision — fully on-device. Screenshots are never saved.")
                     .font(MW.monoSm).foregroundStyle(MW.textMuted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1894,7 +1954,7 @@ struct MainSettingsView: View {
             if !settings.localLLMEnabled {
                 // Collapsed — one-line summary so user knows the section exists
                 // and what it does. Tapping the toggle expands it.
-                Text("Run AI features (structured text, memory, tasks, chat) on-device for free instead of through Pro proxy / API key. Toggle on to pick a model.")
+                Text("Run AI features (structured text, memory, tasks, chat) on this Mac for free when no cloud model is set up. Toggle on to pick a model.")
                     .font(MW.monoSm).foregroundStyle(MW.textMuted)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
@@ -2042,8 +2102,18 @@ struct MainSettingsView: View {
     /// the same routing logic can be re-used later (Dashboard widget,
     /// telemetry, status menu, etc.) without UI baggage.
     private func aiRoutingState() -> (label: String, detail: String, color: Color) {
-        // Local path takes priority — if user activated a local model,
-        // that's what's running (or about to run after warm-up).
+        // TASK-30 — the one route every feature uses: a cloud route the user
+        // set up comes first, the local model only without one.
+        switch TextRoute.current() {
+        case .pro:
+            return ("Cloud", "MetaWhisp Pro server", MW.ok)
+        case .ownKey(let setup):
+            return ("Cloud", "\(setup.provider.displayName) · \(setup.model) (your key)", MW.ok)
+        case .local, .none:
+            break
+        }
+        // No cloud route — if user activated a local model, that's what's
+        // running (or about to run after warm-up).
         if !settings.localLLMActiveModelID.isEmpty,
            let spec = ModelRegistry.model(byID: settings.localLLMActiveModelID) {
             let chipBit = SystemSpecs.chipName  // e.g. "M4 Max"
@@ -2070,26 +2140,6 @@ struct MainSettingsView: View {
                     MW.processing
                 )
             }
-        }
-
-        // No local model — figure out which cloud path is active.
-        if license.isPro {
-            let providerLabel = settings.llmProvider == "cerebras"
-                ? "Cerebras Qwen 3 235B"
-                : "OpenAI GPT-4o-mini"
-            return (
-                "Cloud",
-                "\(providerLabel) via Pro proxy",
-                MW.ok
-            )
-        }
-
-        // Non-Pro: check user-supplied API key (BYOK path).
-        if !settings.activeAPIKey.isEmpty {
-            let providerLabel = settings.llmProvider == "cerebras"
-                ? "Cerebras (your key)"
-                : "OpenAI (your key)"
-            return ("Cloud", providerLabel, MW.ok)
         }
 
         // Nothing wired — AI features no-op for this user.
@@ -2517,7 +2567,7 @@ struct MainSettingsView: View {
                         .fixedSize(horizontal: false, vertical: true)
                     if settings.activeAPIKey.isEmpty {
                         hintRow(color: MW.recording,
-                                "Add an \(activeProviderName) API key in General → Cloud API")
+                                "Add a \(settings.ownProvider.displayName) API key in General → Cloud API")
                     }
                 }
                 if !settings.memoriesEnabled {
@@ -2555,10 +2605,10 @@ struct MainSettingsView: View {
     private var agentSection: some View {
         VStack(alignment: .leading, spacing: MW.sp10) {
             toggleRow(AgentSetup.browserAgent, isOn: $settings.browserAgentOn)
-            if license.isPro {
+            if agentIsOpen {
                 GlassDivider()
                 Text(AgentDisclosure.title).font(MW.mono).foregroundStyle(MW.textSecondary)
-                ForEach(AgentDisclosure.rows, id: \.title) { row in
+                ForEach(AgentDisclosure.rows(for: agentRoute), id: \.title) { row in
                     HStack(alignment: .top, spacing: MW.sp8) {
                         Image(systemName: row.symbol)
                             .font(.system(size: 12))

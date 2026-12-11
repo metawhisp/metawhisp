@@ -57,7 +57,7 @@ struct TasksView: View {
 
     /// ITER-047 Element B — generic gate (local LLM counts) for the reminder bar.
     private var hasLLMAccess: Bool {
-        LLMAccess.has(apiKey: settings.activeAPIKey, isPro: license.isPro, localReady: localLLM.isReady)
+        LLMAccess.has(route: TextRoute.current())
     }
 
     var body: some View {

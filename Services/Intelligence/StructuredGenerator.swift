@@ -114,17 +114,23 @@ final class StructuredGenerator: ObservableObject {
     /// or before the store is set up (a run could then only say "not now").
     func route(mayUseLocal: Bool) -> StructuredRoute? {
         guard modelContainer != nil else { return nil }
-        if mayUseLocal && LocalLLMService.shared.isReady { return .local }
-        return hasCloudLLMAccess ? .cloud : nil
+        switch TextRoute.current(localAllowed: mayUseLocal) {
+        case .local: return .local
+        case .pro, .ownKey: return .cloud
+        case .none: return nil
+        }
     }
 
-    /// The cloud path's setup right now — Pro, or a provider and its key — as
-    /// a value that changes whenever the setup does; nil without one. Only a
-    /// hash of the key is kept.
+    /// The cloud path's setup right now — Pro, or a provider, its model and
+    /// its key — as a value that changes whenever the setup does; nil without
+    /// one. Only a hash of the key is kept.
     var cloudAccessSetup: String? {
-        if LicenseService.shared.isPro { return "pro" }
-        let key = settings.activeAPIKey
-        return key.isEmpty ? nil : settings.llmProvider + ":" + String(key.hashValue)
+        switch TextRoute.current(localAllowed: false) {
+        case .pro: return "pro"
+        case .ownKey(let setup):
+            return setup.provider.rawValue + ":" + setup.model + ":" + String(setup.key.hashValue)
+        case .local, .none: return nil
+        }
     }
 
     /// A meeting with a call context is linked to its calendar event
@@ -487,33 +493,26 @@ final class StructuredGenerator: ObservableObject {
 
         let startedAt = conv.startedAt
         let userPrompt = buildPrompt(transcript: transcript, startedAt: startedAt)
-        NSLog("[StructuredGenerator] ▶︎ conv %@ — transcript %d chars, prompt %d chars, engine=%@, preferCloud=%d", conversationId.uuidString.prefix(8) as CVarArg, transcript.count, userPrompt.count, (!preferCloud && LocalLLMService.shared.isReady) ? "local" : ((LicenseService.shared.isPro && LicenseService.shared.licenseKey != nil) ? "pro" : "byok"), preferCloud ? 1 : 0)
+        // TASK-30 — the one route every feature uses. Backfill paths
+        // (preferCloud=true) never use the local model: pumping 10-50
+        // accumulated conversations through a freshly-activated Phi-4 has
+        // frozen user's Mac in testing — each conversation can be 2-5k
+        // tokens, KV cache compounds, GPU queue saturates.
+        let route = TextRoute.current(localAllowed: !preferCloud)
+        NSLog("[StructuredGenerator] ▶︎ conv %@ — transcript %d chars, prompt %d chars, engine=%@, preferCloud=%d", conversationId.uuidString.prefix(8) as CVarArg, transcript.count, userPrompt.count, route.name, preferCloud ? 1 : 0)
 
         do {
             let response: String
-            // ITER-039 — local LLM takes priority for FRESH dictations
-            // user just produced. Backfill paths (preferCloud=true) bypass
-            // local because pumping 10-50 accumulated conversations through
-            // a freshly-activated Phi-4 has frozen user's Mac in testing —
-            // each conversation can be 2-5k tokens, KV cache compounds, GPU
-            // queue saturates.
-            if !preferCloud, LocalLLMService.shared.isReady {
+            switch route {
+            case .local:
                 response = try await callLocalLLM(system: Self.systemPrompt, user: userPrompt)
-            } else if LicenseService.shared.isPro, let licenseKey = LicenseService.shared.licenseKey {
+            case .pro(let licenseKey):
                 response = try await callProProxy(system: Self.systemPrompt, user: userPrompt, licenseKey: licenseKey)
-            } else {
-                let apiKey = settings.activeAPIKey
-                guard !apiKey.isEmpty else {
-                    NSLog("[StructuredGenerator] No API key — skipping")
-                    return .notNow
-                }
-                let provider = LLMProvider(rawValue: settings.llmProvider) ?? .openai
-                response = try await llm.complete(
-                    system: Self.systemPrompt,
-                    user: userPrompt,
-                    apiKey: apiKey,
-                    provider: provider
-                )
+            case .ownKey(let setup):
+                response = try await llm.complete(system: Self.systemPrompt, user: userPrompt, setup: setup)
+            case .none:
+                NSLog("[StructuredGenerator] No model to send to — skipping")
+                return .notNow
             }
 
             guard let parsed = parseResponse(response) else {
@@ -954,7 +953,7 @@ final class StructuredGenerator: ObservableObject {
     /// read or copy — replaces the manual "paste transcript into ChatGPT" loop.
     ///
     /// Runs on the HEAVY tier (user-facing quality, unlike the mini-tier
-    /// structured extraction). Local LLM takes priority when loaded.
+    /// structured extraction), on the one route every feature uses (TASK-30).
     func generateActionPlan(transcript: String, title: String?) async throws -> String {
         let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 40 else {
@@ -962,37 +961,50 @@ final class StructuredGenerator: ObservableObject {
         }
         let (system, user) = ConversationTextAssembler.actionPlanPrompt(transcript: trimmed, title: title)
 
-        // Local LLM first (free + private) when active. ITER-051 F1.2 —
-        // chunked map-reduce so an hour-long transcript's plan covers the
-        // whole meeting, not the first ~2 minutes (old 2000-char cap).
-        if LocalLLMService.shared.isReady {
+        // TASK-30 — the one route every feature uses. ITER-051 F1.2 — the
+        // local model folds chunk by chunk so an hour-long transcript's plan
+        // covers the whole meeting, not the first ~2 minutes.
+        let route = TextRoute.current()
+        let unitLimit: Int
+        switch route {
+        case .local:
             return try await LocalLLMService.shared.completeChunked(system: system, user: user)
+        case .none:
+            throw ProcessingError.apiError("Set up Pro or your own key to generate an action plan")
+        case .pro:
+            unitLimit = LLMRequestBody.safePromptChars
+        case .ownKey:
+            unitLimit = route.unitLimit
         }
-        guard LicenseService.shared.isPro, let licenseKey = LicenseService.shared.licenseKey else {
-            throw ProcessingError.apiError("Pro required to generate an action plan")
-        }
-        // The proxy takes one prompt at a time, and an 87-minute meeting is
+        // The cloud takes one prompt at a time, and an 87-minute meeting is
         // longer than it accepts — the same reason the local path folds. Same
-        // fold, so the plan covers the whole meeting on either engine
+        // fold, so the plan covers the whole meeting on every engine
         // (2026-09-04; before this the Pro path sent 47 000 chars and got
         // HTTP 400 back).
         var skipped = 0
         var ofParts = 0
         let plan = try await ChunkedCompletion.run(
             system: system, user: user,
-            chunkChars: ChunkedCompletion.graphemeBudget(for: user, unitLimit: LLMRequestBody.safePromptChars),
+            chunkChars: ChunkedCompletion.graphemeBudget(for: user, unitLimit: unitLimit),
             // Skips accumulate across fold rounds while each round has its
             // own part count — keeping the largest is what makes "N of M"
             // true (independent review: two skips in a round of three then
             // one in a round of two read as "3 of 2").
             onChunkSkipped: { _, of, _ in skipped += 1; ofParts = max(ofParts, of) }
         ) { sys, usr, _ in
-            try await self.callProAdvice(system: sys, user: usr, licenseKey: licenseKey,
-                                         tier: .heavy, serviceId: "ActionPlan",
-                                         timeout: 60, label: "Action-plan")
+            switch route {
+            case .pro(let licenseKey):
+                return try await self.callProAdvice(system: sys, user: usr, licenseKey: licenseKey,
+                                                    tier: .heavy, serviceId: "ActionPlan",
+                                                    timeout: 60, label: "Action-plan")
+            case .ownKey(let setup):
+                return try await self.llm.complete(system: sys, user: usr, setup: setup)
+            case .local, .none:
+                throw ProcessingError.noAPIKey
+            }
         }.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !plan.isEmpty else { throw ProcessingError.apiError("Empty plan from LLM") }
-        NSLog("[StructuredGenerator] Action-plan pro ✅ plan %d chars, %d of %d sections skipped", plan.count, skipped, ofParts)
+        NSLog("[StructuredGenerator] Action-plan %@ ✅ plan %d chars, %d of %d sections skipped", route.name, plan.count, skipped, ofParts)
         // A plan that covers part of the meeting says so: dropping a section
         // quietly is the same lie as dropping the microphone quietly.
         guard skipped > 0 else { return plan }
@@ -1089,20 +1101,16 @@ final class StructuredGenerator: ObservableObject {
     // Internal (was private) — ITER-050 B1.1: ProjectAggregator checks access
     // before a pass that could otherwise change nothing.
     var hasLLMAccess: Bool {
-        // ITER-039 — `LocalLLMService.isReady` is the third clause. Free
-        // users with a downloaded + activated MLX model now get
-        // StructuredGenerator (structured-text cleanup, the most-used LLM
-        // call in the app) working without any API key or Pro subscription.
-        !settings.activeAPIKey.isEmpty
-            || LicenseService.shared.isPro
-            || LocalLLMService.shared.isReady
+        // TASK-30 — the one route every feature uses; a loaded local model
+        // counts (ITER-039).
+        TextRoute.current() != .none
     }
 
     /// ITER-075 step 1 (1.6) — the cloud path alone: a key or Pro. The
     /// backfills run only there (a pass of many prompts through the local
     /// model froze a Mac, 2026-05-13), so they start only with it.
     var hasCloudLLMAccess: Bool {
-        !settings.activeAPIKey.isEmpty || LicenseService.shared.isPro
+        TextRoute.current(localAllowed: false).isCloud
     }
 
     /// ITER-075 step 1 (1.5) — a thrown error that says the service could not
@@ -1115,7 +1123,7 @@ final class StructuredGenerator: ObservableObject {
         if let urlError = error as? URLError { return urlError.code != .timedOut }
         guard let processing = error as? ProcessingError else { return false }
         switch processing {
-        case .noAPIKey:
+        case .noAPIKey, .planRefused:
             return true
         case .http(let status, _, _):
             return [401, 403, 404, 408, 429].contains(status) || status >= 500

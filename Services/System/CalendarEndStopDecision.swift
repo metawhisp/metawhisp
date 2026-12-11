@@ -96,6 +96,9 @@ extension CalendarEndStopDecision {
     ///     continues whether or not the card is tapped, so a second card asks
     ///     nothing new. What ends a recording past this point is audio going
     ///     quiet — `stopNow`, or `hardStop` once the budget is spent.
+    ///   - recordingCall: TASK-46 (owner D1, 2026-12-08: the calendar does not stop a recording) — the recording's call
+    ///     from its app's audio. `live`: the event's end stops nothing, the check only re-arms. `letGo`: the user left
+    ///     the call, so its page seen lately no longer counts as "a call is on". `unknown`: the rules below as before.
     ///   - graceSeconds: grace period after `eventEnd` before any stop
     ///     decision. Default 60s — covers the common "couple of minutes
     ///     to wrap up" overrun.
@@ -117,6 +120,7 @@ extension CalendarEndStopDecision {
         lastCallSeenAt: Date? = nil,
         overrunCardShown: Bool = false,
         quietForSeconds: TimeInterval = 0,
+        recordingCall: RecordingCall = .unknown,
         graceSeconds: TimeInterval = CalendarEndStopDecisionRules.defaultGraceSeconds,
         extensionSeconds: TimeInterval = CalendarEndStopDecisionRules.defaultExtensionSeconds,
         callSeenWithinSeconds: TimeInterval = CalendarEndStopDecisionRules.defaultCallSeenWithinSeconds,
@@ -126,8 +130,10 @@ extension CalendarEndStopDecision {
         // Inside event OR within grace window → keep going.
         let secondsPastEnd = now.timeIntervalSince(eventEnd)
         if secondsPastEnd < graceSeconds { return .keepRunning }
+        if recordingCall == .live { return .silentExtend(newDeadline: now.addingTimeInterval(extensionSeconds)) }
 
-        let callSeen = lastCallSeenAt.map { now.timeIntervalSince($0) <= callSeenWithinSeconds } ?? false
+        let callSeen = recordingCall != .letGo
+            && (lastCallSeenAt.map { now.timeIntervalSince($0) <= callSeenWithinSeconds } ?? false)
 
         // Past grace + exhausted notify budget → force stop, UNLESS audio is
         // currently active. 2026-05-15 bug: user's Google-Meet-in-Chrome call

@@ -26,6 +26,7 @@ struct WindowNode: @unchecked Sendable {
     /// A page's size on screen, to tell the page from a side panel.
     var area: Double = 0
     var children: [WindowNode] = []
+    var hasUnobservedRows = false
     /// The live element; nil in a node made by hand.
     var element: AXUIElement? = nil
 }
@@ -91,10 +92,12 @@ enum WindowEyes {
         let root = page ?? window
         var controls: [(node: WindowNode, name: String, field: Bool, region: WebRegion?)] = []
         var texts: [String] = []
+        var hasUnobservedRows = false
         func visit(_ node: WindowNode, chain: [(parent: WindowNode, index: Int)], region: WebRegion?) {
             if node.protectedContent && !textRoles.contains(node.role) { return }
             // The window's own frame buttons: closing a window stays the user's, as Cmd-W does.
             if let subrole = node.subrole, windowFrameButtons.contains(subrole) { return }
+            hasUnobservedRows = hasUnobservedRows || node.hasUnobservedRows
             let region = page == nil ? nil : webRegion(at: node, inherited: region)
             if textRoles.contains(node.role) || (node.editable && node.role != "AXWebArea") {
                 let named = name(of: node, chain: chain)
@@ -159,10 +162,11 @@ enum WindowEyes {
         let whole = texts.joined(separator: "\n")
         let shown = String(whole.prefix(maxText))
         let address = page?.url ?? "app:" + (bundleID ?? "unknown")
-        var observed = ObservedPage(url: address, title: words(window.title) ?? "", truncated: controls.count > kept.count,
+        var observed = ObservedPage(url: address, title: words(window.title) ?? "",
+                                    truncated: hasUnobservedRows || controls.count > kept.count,
                                     flags: PageFlags(loginForm: loginForm, paymentForm: false), elements: elements,
                                     text: shown)
-        observed.textCut = shown.count < whole.count
+        observed.textCut = hasUnobservedRows || shown.count < whole.count
         return WindowLook(page: observed, handles: handles, fullText: String(whole.prefix(maxFullText)),
                           hasWebArea: page != nil)
     }
@@ -285,7 +289,7 @@ enum WindowReader {
 
     private static func node(_ element: AXUIElement, depth: Int, left: inout Int, until end: Date,
                              inTree: Bool = true, includeValue: Bool = true,
-                             expectedMetadata: WindowControlIdentity? = nil) -> WindowNode {
+                             expectedMetadata: WindowControlIdentity? = nil, insideWebArea: Bool = false) -> WindowNode {
         left -= 1
         var values: CFArray?
         _ = AXUIElementCopyMultipleAttributeValues(element, attributesRead as CFArray, AXCopyMultipleAttributeOptions(rawValue: 0),
@@ -357,14 +361,69 @@ enum WindowReader {
         }
         // A field is a leaf for the eyes; a secret field's insides are never read.
         guard inTree, !node.protectedContent, depth < maxDepth, !node.editable || (includeValue && node.role == "AXGroup"),
-              let children = at(5) as? [AXUIElement] else {
+              let rawChildren = at(5) as? [AXUIElement] else {
             return node
         }
-        for child in children {
+        let inWebArea = insideWebArea || node.role == "AXWebArea"
+        let projection: [TableChild<AXUIElement>]?
+        if includeValue, !inWebArea, node.role == "AXTable", rawChildren.count > WindowEyes.maxElements,
+           left > 0, Date() < end, !Task.isCancelled,
+           let visible = attribute(element, kAXVisibleRowsAttribute) as? [AXUIElement], !visible.isEmpty,
+           Date() < end, let rows = attribute(element, kAXRowsAttribute) as? [AXUIElement] {
+            let roleDeadline = min(end, Date().addingTimeInterval(TimeInterval(HereEyes.messagingTimeout)))
+            projection = visibleTableChildren(rawChildren, rows: rows, visibleRows: visible, roleProbeBudget: left / 2) { row in
+                guard left > 0, Date() < roleDeadline, !Task.isCancelled else { return false }
+                left -= 1
+                return string(row, kAXRoleAttribute) == "AXRow"
+            }
+        } else {
+            projection = nil
+        }
+        node.hasUnobservedRows = projection != nil
+        for child in projection ?? rawChildren.map(TableChild.element) {
             guard left > 0, Date() < end else { break }
-            node.children.append(self.node(child, depth: depth + 1, left: &left, until: end, includeValue: includeValue))
+            switch child {
+            case .element(let element):
+                node.children.append(self.node(element, depth: depth + 1, left: &left, until: end,
+                                               includeValue: includeValue, insideWebArea: inWebArea))
+            case .rowBoundary:
+                node.children.append(WindowNode(role: "AXRow"))
+            }
         }
         return node
+    }
+
+    enum TableChild<Child: Hashable>: Equatable {
+        case element(Child)
+        case rowBoundary
+    }
+
+    /// Native tables can expose thousands of offscreen rows before the neighboring editor. Read their viewport
+    /// in the original order and keep supplementary children such as headers. A skipped run of rows still
+    /// separates its neighbors when a field looks for a preceding label.
+    static func visibleTableChildren<Child: Hashable>(_ children: [Child], rows: [Child], visibleRows: [Child],
+                                                      roleProbeBudget: Int, isRow: (Child) -> Bool) -> [TableChild<Child>]? {
+        let allRows = Set(rows)
+        let visible = Set(visibleRows)
+        let allChildren = Set(children)
+        guard allRows.count > WindowEyes.maxElements, !visible.isEmpty, visible.isStrictSubset(of: allRows),
+              allRows.isSubset(of: allChildren), allRows.count - visible.count <= roleProbeBudget,
+              visible.count == visibleRows.count, allRows.count == rows.count, allChildren.count == children.count else {
+            return nil
+        }
+        var retained: [TableChild<Child>] = []
+        var skippedRows = false
+        for child in children {
+            if allRows.contains(child), !visible.contains(child) {
+                guard isRow(child) else { return nil }
+                skippedRows = true
+                continue
+            }
+            if skippedRows { retained.append(.rowBoundary) }
+            skippedRows = false
+            retained.append(.element(child))
+        }
+        return retained
     }
 
     static let keyMessagingTimeout: Float = 0.15

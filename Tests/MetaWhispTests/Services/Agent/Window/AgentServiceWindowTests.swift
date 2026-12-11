@@ -39,6 +39,37 @@ final class AgentServiceWindowTests: XCTestCase {
         h.runners.first?.finish(ErrandOutcome(ending: .done, answer: "ok", sources: [], sheet: nil, rows: 0))
     }
 
+    /// TASK-3.12 — every event of an errand in an app's window says which app, its end too: its card names it.
+    /// A browser errand's events name none.
+    func testAWindowErrandsEventsNameItsApp() async {
+        let h = AgentServiceHarness()
+        defer { h.cleanUp() }
+        let service = h.makeService()
+        for place in [ErrandPlace.computer(target), .window(target)] {
+            let id = service.start(goal: "Reply to Charlie", origin: .chat(messageID: UUID()), place: place).id!
+            let run = await h.runner(for: id)
+            run?.say(.working(title: "Reply to Charlie", done: 0, wanted: nil))
+            service.stop(id)
+            let updates = h.updates.filter { $0.id == id }
+            XCTAssertEqual(updates.count, 2, "its work and its end")
+            XCTAssertEqual(updates.map(\.app), ["Mail", "Mail"])
+        }
+        // Stopped before its run said anything: the end alone names the app.
+        let early = service.start(goal: "Reply to Charlie", origin: .chat(messageID: UUID()), place: .computer(target)).id!
+        service.stop(early)
+        XCTAssertEqual(h.updates.filter { $0.id == early }.map(\.app), ["Mail"])
+        XCTAssertNil(ErrandPlace.computer(nil).app, "no app could be told")
+
+        h.link.connect()
+        let web = service.start(goal: "Collect ten shops", origin: .chat(messageID: UUID())).id!
+        let run = await h.runner(for: web)
+        run?.say(.working(title: "Shops", done: 0, wanted: 10))
+        service.stop(web)
+        let updates = h.updates.filter { $0.id == web }
+        XCTAssertFalse(updates.isEmpty)
+        XCTAssertEqual(updates.compactMap(\.app), [], "a browser errand names no app")
+    }
+
     /// While another errand runs, one in the user's window is refused, not queued: by its turn the window may be
     /// another. A browser errand still queues.
     func testAWindowErrandWaitsForNone() async {

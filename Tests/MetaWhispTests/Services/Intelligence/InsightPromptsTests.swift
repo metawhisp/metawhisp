@@ -3,13 +3,8 @@ import XCTest
 
 /// Pure-function tests for `InsightPrompts.buildUserPrompt(...)`.
 ///
-/// `InsightPrompts.systemPrompt` is the strict reference-derived rule sheet
-/// (do/don't, GOOD/BAD examples, confidence calibration). Not unit-tested
-/// directly — its purpose is shaping the LLM's output, validated by the
-/// `InsightOutputParser` tests downstream.
-///
 /// `buildUserPrompt(...)` is the per-call payload assembled from current
-/// screen state + activity history + previous insights for dedup. It IS a
+/// screen state + the user's own records + previous insights for dedup. It IS a
 /// pure function of its inputs and gets these tests.
 final class InsightPromptsTests: XCTestCase {
 
@@ -22,7 +17,6 @@ final class InsightPromptsTests: XCTestCase {
             appName: "Terminal",
             windowTitle: "ssh prod-db-01 — vim deploy.sh",
             ocr: "git stash list\nstash@{0}: WIP on main",
-            activitySummary: "",
             previousInsights: []
         )
         XCTAssertTrue(p.contains("CURRENT APP: Terminal"))
@@ -36,7 +30,6 @@ final class InsightPromptsTests: XCTestCase {
             appName: "Slack",
             windowTitle: nil,
             ocr: "anything here",
-            activitySummary: "",
             previousInsights: []
         )
         XCTAssertTrue(p.contains("CURRENT APP: Slack"))
@@ -51,7 +44,6 @@ final class InsightPromptsTests: XCTestCase {
             appName: "Calendar",
             windowTitle: "September 2026",
             ocr: "Q3 review · Sept 12, 2026 · 2:00 PM",
-            activitySummary: "",
             previousInsights: []
         )
         XCTAssertTrue(p.contains("Q3 review · Sept 12, 2026"))
@@ -66,47 +58,11 @@ final class InsightPromptsTests: XCTestCase {
             appName: "Notion",
             windowTitle: "Doc",
             ocr: huge,
-            activitySummary: "",
             previousInsights: []
         )
         // Whole prompt should be reasonably bounded — not 5000+ chars of x's.
         XCTAssertLessThan(p.count, 3500,
                           "Prompt grew too large; OCR truncation didn't apply")
-    }
-
-    // MARK: - Activity summary
-
-    /// Activity summary block (last hour aggregate) is included verbatim.
-    /// Builder is just stitching strings; aggregation lives elsewhere.
-    func test_userPrompt_includesActivitySummary() {
-        let summary = """
-            ACTIVITY SUMMARY (last 60 min, 25 frames):
-            App | Window | Screenshots | Est. Duration
-            ------------------------------------------------------------
-            Terminal | ssh prod-db-01 | 12 | 0.2 min
-            Slack    | #deploys       |  8 | 0.1 min
-            """
-        let p = InsightPrompts.buildUserPrompt(
-            appName: "Terminal",
-            windowTitle: "ssh prod-db-01",
-            ocr: "...",
-            activitySummary: summary,
-            previousInsights: []
-        )
-        XCTAssertTrue(p.contains("ACTIVITY SUMMARY"))
-        XCTAssertTrue(p.contains("Terminal | ssh prod-db-01 | 12"))
-    }
-
-    /// Empty activity summary is fine — the block is just skipped.
-    func test_userPrompt_omitsEmptyActivitySummary() {
-        let p = InsightPrompts.buildUserPrompt(
-            appName: "Mail",
-            windowTitle: "Inbox",
-            ocr: "From: boss@…",
-            activitySummary: "",
-            previousInsights: []
-        )
-        XCTAssertFalse(p.contains("ACTIVITY SUMMARY"))
     }
 
     // MARK: - Previous insights for dedup
@@ -119,7 +75,6 @@ final class InsightPromptsTests: XCTestCase {
             appName: "Terminal",
             windowTitle: "ssh ...",
             ocr: "...",
-            activitySummary: "",
             previousInsights: [
                 "Stashed changes 2h ago — git stash pop",
                 "Sensitive credentials visible — mask before sharing"
@@ -142,7 +97,6 @@ final class InsightPromptsTests: XCTestCase {
             appName: "Slack",
             windowTitle: "DM",
             ocr: "...",
-            activitySummary: "",
             previousInsights: []
         )
         XCTAssertFalse(p.contains("PREVIOUSLY PROVIDED INSIGHTS"))
@@ -157,7 +111,6 @@ final class InsightPromptsTests: XCTestCase {
             appName: "Slack",
             windowTitle: "x",
             ocr: "x",
-            activitySummary: "",
             previousInsights: many
         )
         XCTAssertTrue(p.contains("Insight number 1 about something"))

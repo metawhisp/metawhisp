@@ -671,7 +671,7 @@ struct ConversationDetailView: View {
         NSLog("[ConversationDetailView] PLAN start conv %@ — transcript %d chars",
               conversationId.uuidString.prefix(8) as CVarArg, fullTranscriptText.count)
         isGeneratingPlan = true
-        NSLog("[ConversationDetailView] PLAN ▶︎ conv %@ — %d transcript items, %d chars, engine=%@", conversationId.uuidString.prefix(8) as CVarArg, transcript.count, fullTranscriptText.count, LocalLLMService.shared.isReady ? "local" : (LicenseService.shared.isPro ? "pro" : "none"))
+        NSLog("[ConversationDetailView] PLAN ▶︎ conv %@ — %d transcript items, %d chars, engine=%@", conversationId.uuidString.prefix(8) as CVarArg, transcript.count, fullTranscriptText.count, TextRoute.current().name)
         defer { isGeneratingPlan = false }
         lastError = nil
         actionPlan = nil

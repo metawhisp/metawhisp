@@ -73,6 +73,8 @@ struct LiveHintsEnvironment: Sendable {
     var pauseWindows: @MainActor @Sendable () -> [LiveSampleRange]
     /// The recording generation. A result of another meeting is dropped.
     var generation: @MainActor @Sendable () -> Int
+    /// TASK-26 — the recording's id, which the live passes name to the Pro proxy; nil in tests that do not care.
+    var meetingID: @MainActor @Sendable () -> UUID? = { nil }
     /// The engine, waited for while it is getting ready.
     var engine: @Sendable () async -> (any TranscriptionEngine)?
     /// The pinned transcription language, nil when it is automatic.
@@ -297,6 +299,15 @@ final class LiveHintsMeeting: LiveHintsSession {
             languageProvider: { await language() },
             promptWordsProvider: { code in await environment.promptWords(code) },
             generationProvider: { await generation() },
+            // TASK-26 — the live passes name their place in the meeting: the tracker's numbers are its own, and its
+            // zero sits at `systemBaseIndex` on the meeting's timeline — after a restart too, where the new buffer's
+            // numbers are not the meeting's (Codex span review, P2); the user's side starts at the meeting's start.
+            span: { [weak self] stream, range in
+                await MainActor.run {
+                    Self.liveSpan(meeting: environment.meetingID(), stream: stream, range: range,
+                                  systemBase: self?.systemBaseIndex ?? 0, systemFed: self?.systemSamplesFed ?? 0)
+                }
+            },
             onBalanceSpent: { [weak self] in
                 // The work runs off the main actor: the card is the main
                 // actor's, and the halt belongs there.
@@ -635,6 +646,22 @@ final class LiveHintsMeeting: LiveHintsSession {
     /// progress goes away, the read cursor goes back to the silence that
     /// padded the new buffer, and the distance between the tracker's zero and
     /// the meeting is computed again (§3.2).
+    /// TASK-26 — where a live pass sits in its meeting. The tracker's numbers are its own: the other side's start at
+    /// `systemBase` on the meeting's timeline (after a restart too, where the new buffer's numbers are not the
+    /// meeting's); the user's side starts at the meeting's start. A range of the other side outside the audio this
+    /// capture has fed since its last restart (`systemFed`) is not of this capture — a call queued before a restart —
+    /// and names no span: read against the new base it would claim time the meeting has not reached (Codex span
+    /// review 2); the server then counts it as it counts audio without a span.
+    nonisolated static func liveSpan(meeting: UUID?, stream: LiveStream, range: LiveSampleRange,
+                                     systemBase: Int, systemFed: Int) -> MeetingSpan? {
+        switch stream {
+        case .me: return MeetingSpan.of(meeting: meeting, from: range.from, to: range.to)
+        case .them:
+            guard range.to <= systemFed else { return nil }
+            return MeetingSpan.of(meeting: meeting, from: range.from + systemBase, to: range.to + systemBase)
+        }
+    }
+
     private func rebaseSystemChannel() async {
         guard canFeedStreams else { return }
         let system = environment.system

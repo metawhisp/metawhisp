@@ -59,6 +59,8 @@ actor LiveEngineTranscriber: LiveTranscriber {
     typealias PromptWordsProvider = @Sendable (String?) async -> [String]
     /// The recording a call belongs to. A result for another one is dropped.
     typealias GenerationProvider = @Sendable () async -> Int
+    /// TASK-26 — where a stream's sample range sits in its meeting (`MeetingSpan`); nil when it is not known.
+    typealias SpanProvider = @Sendable (LiveStream, LiveSampleRange) async -> MeetingSpan?
     /// The hook the tests use to hold the task that asks the engine.
     ///
     /// The task waits here before it asks the engine, so a test can stop the
@@ -72,6 +74,7 @@ actor LiveEngineTranscriber: LiveTranscriber {
     private let languageProvider: LanguageProvider
     private let promptWordsProvider: PromptWordsProvider
     private let generationProvider: GenerationProvider
+    private let spanProvider: SpanProvider
     private let onBalanceSpent: (@Sendable () -> Void)?
     private let beforeDispatch: BeforeDispatch?
     private let deadline: Duration
@@ -115,6 +118,7 @@ actor LiveEngineTranscriber: LiveTranscriber {
          languageProvider: @escaping LanguageProvider,
          promptWordsProvider: @escaping PromptWordsProvider,
          generationProvider: @escaping GenerationProvider,
+         span: @escaping SpanProvider = { _, _ in nil },
          onBalanceSpent: (@Sendable () -> Void)? = nil,
          deadline: Duration = LiveEngineTranscriber.deadline,
          maximumQueueAge: Duration = LiveEngineTranscriber.maximumQueueAge,
@@ -124,6 +128,7 @@ actor LiveEngineTranscriber: LiveTranscriber {
         self.languageProvider = languageProvider
         self.promptWordsProvider = promptWordsProvider
         self.generationProvider = generationProvider
+        self.spanProvider = span
         self.onBalanceSpent = onBalanceSpent
         self.deadline = deadline
         self.maximumQueueAge = maximumQueueAge
@@ -138,7 +143,9 @@ actor LiveEngineTranscriber: LiveTranscriber {
     /// The outcome is typed: the text, a timeout, a cancellation, or the
     /// error the engine threw. A timeout drops the text of that clip — the
     /// engine call goes on, and the stream waits for it.
-    func call(samples: [Float], stream: LiveStream) async -> LiveCall.Outcome<TranscriptionResult> {
+    /// `range`: the stream's samples the audio covers, when the caller knows them — the call then names its place in
+    /// the meeting to the Pro proxy (TASK-26).
+    func call(samples: [Float], stream: LiveStream, range: LiveSampleRange? = nil) async -> LiveCall.Outcome<TranscriptionResult> {
         // The balance is looked at first: once the minutes are gone, every
         // call fails at once — nothing waits, and the engine is never asked.
         if let spent = balanceSpentError {
@@ -197,6 +204,8 @@ actor LiveEngineTranscriber: LiveTranscriber {
         // above is only the quick way out, and a cancellation is
         // cooperative — the body of the task runs even when it was cancelled.
         let token = stopToken
+        let span: MeetingSpan?
+        if let range { span = await spanProvider(stream, range) } else { span = nil }
         let task = Task { () -> EngineAnswer in
             // The test waits here: the session may be stopped while the task
             // is on its way, and the check that stands right before the
@@ -209,10 +218,12 @@ actor LiveEngineTranscriber: LiveTranscriber {
                 // The live path never bills: the meeting is booked once when
                 // it ends. The four-argument call is the only one that says
                 // so — the convenience overloads bill.
-                let result = try await engine.transcribe(audioSamples: samples,
-                                                         language: language,
-                                                         promptWords: promptWords,
-                                                         countUsage: false)
+                let result = try await MeetingSpan.$current.withValue(span) {
+                    try await engine.transcribe(audioSamples: samples,
+                                                language: language,
+                                                promptWords: promptWords,
+                                                countUsage: false)
+                }
                 return .text(result)
             } catch {
                 return .failed(error)
@@ -346,7 +357,7 @@ actor LiveEngineTranscriber: LiveTranscriber {
         if countUsage {
             NSLog("[LiveHints] a live call asked to bill — the live path never bills")
         }
-        switch await call(samples: samples, stream: .them) {
+        switch await call(samples: samples, stream: .them, range: range) {
         case .text(let result):
             return result.text
         case .timeout:

@@ -50,7 +50,7 @@ final class MeetingCoachStopTests: XCTestCase {
 
         let stopBody = try functionBody("private func stopMeetingRecording(reason: String)")
         XCTAssertTrue(stopBody.contains("MeetingAutoStartGate.shared.decline(eventID: eventID)"))
-        XCTAssertTrue(stopBody.contains("MeetingAutoStartGate.shared.stoppedByHand()"))
+        XCTAssertTrue(stopBody.contains("MeetingAutoStartGate.shared.stoppedByHand(callKnown: callKnown)"))
 
         let gate = MeetingAutoStartGate(now: { Date(timeIntervalSince1970: 1_000) })
         let event = (id: "card-stop-event", title: "Planning call")

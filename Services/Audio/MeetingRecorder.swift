@@ -104,6 +104,9 @@ final class MeetingRecorder: ObservableObject {
     /// Which recording is running. A sniff task from an earlier recording
     /// must not judge — or stop — the one that replaced it.
     var recordingGeneration: Int { startGeneration }
+    /// TASK-26 — the running recording's id, new at every start: its audio names it to the Pro proxy (`MeetingSpan`),
+    /// the live passes and the final pass alike, so the server counts the meeting once.
+    private(set) var meetingID = UUID()
 
     let mic: AudioRecordingService
     let systemAudio: SystemAudioCaptureService
@@ -256,6 +259,8 @@ final class MeetingRecorder: ObservableObject {
     struct Capture {
         let mic: [Float]
         let system: [Float]
+        /// TASK-26 — the recording's own id: its audio names it to the Pro proxy (`MeetingSpan`).
+        var meeting = UUID()
         /// Samples the tap produced across the whole meeting, before pause
         /// mutes: an empty capture must not look like a quiet one.
         let tapSamples: Int
@@ -431,6 +436,7 @@ final class MeetingRecorder: ObservableObject {
         isStarting = true
         isManualMode = manualMode
         startGeneration += 1
+        meetingID = UUID()
         let gen = startGeneration  // AUD-008
 
         Task { [weak self] in
@@ -724,7 +730,7 @@ final class MeetingRecorder: ObservableObject {
         NSLog("[MeetingRecorder] Stopped: mic=%d samples (%d produced by the tap, %d pause windows muted), system=%d samples",
               micSamples.count, tapSamples, mutedWindowCount, sysSamples.count)
 
-        return Capture(mic: micSamples, system: sysSamples, tapSamples: tapSamples,
+        return Capture(mic: micSamples, system: sysSamples, meeting: meetingID, tapSamples: tapSamples,
                        micChannelWasSilent: micChannelWasSilent, outages: outages,
                        outageSeconds: outageSeconds, micDownAtStop: micDownAtStop,
                        micUnavailable: micUnavailable, micZeroRunSeconds: micZeroRunSeconds,

@@ -463,6 +463,50 @@ final class JevDecisionEngineTests: XCTestCase {
         XCTAssertEqual(risk.grant ?? -1, 0.34, accuracy: 1e-9)
     }
 
+    func testComputerWriteSendsOnlyTheOriginalRequestAndVerifiedAppIdentity() async throws {
+        let request = ComputerWriteRequest(userRequest: "Read Notes and write the answer here",
+                                           appName: "TextEdit", bundleID: "com.apple.TextEdit",
+                                           followsCapturedContext: true)
+        let engine = JevDecisionEngine(jev: JevEngine(licenseKey: { "LICENSE-1" }, send: { call in
+            let data = try XCTUnwrap(call.httpBody)
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let state = try XCTUnwrap(body["state"] as? [String: Any])
+            XCTAssertEqual(Set(state.keys), ["user_request", "app_name", "bundle_id", "verified_continuation_of_capture"])
+            XCTAssertEqual(state["user_request"] as? String, request.userRequest)
+            XCTAssertEqual(state["app_name"] as? String, "TextEdit")
+            XCTAssertEqual(state["bundle_id"] as? String, "com.apple.TextEdit")
+            XCTAssertEqual(state["verified_continuation_of_capture"] as? Bool, true)
+            let questions = try XCTUnwrap(body["questions"] as? [String: [String: Any]])
+            XCTAssertEqual(Set(questions.keys), ["write_destination"])
+            XCTAssertEqual(questions["write_destination"]?["type"] as? String, "noul")
+            let json = #"{"model":"jev","answers":{"write_destination":{"type":"noul","noul":0.96}},"usage":{"input_tokens":300,"output_tokens":0}}"#
+            let response = try XCTUnwrap(HTTPURLResponse(url: JevEngine.endpoint, statusCode: 200,
+                                                         httpVersion: nil, headerFields: nil))
+            return (Data(json.utf8), response)
+        }, log: { _ in }))
+
+        let answer = try await engine.computerWrite(request)
+        XCTAssertEqual(answer.probability?.value, 0.96)
+        XCTAssertEqual(answer.usage?.costUSD ?? -1, 300 * JevDecisionEngine.usdPerInputToken, accuracy: 1e-12)
+    }
+
+    func testComputerWriteRefusesAnOversizedRequestWithoutSendingIt() async {
+        let request = ComputerWriteRequest(userRequest: String(repeating: "é", count: 30_000), // two UTF-8 bytes each
+                                           appName: "TextEdit", bundleID: "com.apple.TextEdit",
+                                           followsCapturedContext: true)
+        let engine = JevDecisionEngine(jev: JevEngine(licenseKey: { "LICENSE-1" }, send: { _ in
+            XCTFail("the user's request must not be truncated and sent as a different request")
+            throw URLError(.badURL)
+        }, log: { _ in }))
+
+        do {
+            _ = try await engine.computerWrite(request)
+            XCTFail("the oversized request must fail closed")
+        } catch {
+            XCTAssertEqual(error as? JevDecisionEngine.Failure, .invalid)
+        }
+    }
+
     // MARK: - The call
 
     /// Anything but an answer — the server unavailable, a late call, an

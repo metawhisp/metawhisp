@@ -366,6 +366,66 @@ final class GateHoldsACallStoppedByHandTests: XCTestCase {
                        "the person stopped the meeting this event is")
     }
 
+    /// Another call's recording runs while event B starts (owner D3: B starts only once its own call is joined); the
+    /// person stops that recording by hand. Returns B.
+    private func handStopOfACallWhileBStarted(_ g: MeetingAutoStartGate, _ clock: Clock,
+                                              callKnown: Bool) -> (id: String, title: String) {
+        tick(g, clock, call: "Google Meet", seconds: 600, recording: true)
+        let b = (id: "B", title: "Retro")
+        clock.now += 1
+        _ = g.evaluate(callName: "Google Meet", calendarEventNow: b, calendarEventInProgress: b, isRecording: true,
+                       practiceHoldsCapture: false)
+        tick(g, clock, call: "Google Meet", seconds: 300, recording: true, inProgress: b)
+        g.stoppedByHand(callKnown: callKnown)
+        return b
+    }
+
+    private func retried(_ g: MeetingAutoStartGate, _ clock: Clock, _ ev: (id: String, title: String)) -> Bool {
+        (0...CalendarAutoStartRetry.cooldownTicks).contains { _ in
+            clock.now += 1
+            return g.evaluate(callName: "Google Meet", calendarEventNow: nil, calendarEventInProgress: ev,
+                              isRecording: false, practiceHoldsCapture: false, eventCallInFront: true)
+                == .calendarReady(name: ev.title, eventID: ev.id)
+        }
+    }
+
+    /// Independent review of I46-5c6, #2 — stopping that recording is about its own call, not B: B is not refused,
+    /// and once the person is in B's call its retry fires. The stopped call itself is kept from being taken for B's by
+    /// the call watch (`RecordingCallWatch.lastCallHeld`).
+    func testAStopByHandOfAnotherCallDoesNotRefuseAnEventThatStartedDuringIt() {
+        let clock = Clock()
+        let g = gate(clock)
+        let b = handStopOfACallWhileBStarted(g, clock, callKnown: true)
+        XCTAssertFalse(g.isDeclined(eventID: b.id))
+        XCTAssertTrue(retried(g, clock, b), "the person joined B")
+    }
+
+    /// The pair: with the stopped recording's call not known (started by hand, or no call seen), nothing tells B's call
+    /// from the one stopped, so B is refused as before.
+    func testAStopByHandOfAnUnknownCallRefusesTheEventRunningNow() {
+        let clock = Clock()
+        let g = gate(clock)
+        let b = handStopOfACallWhileBStarted(g, clock, callKnown: false)
+        XCTAssertTrue(g.isDeclined(eventID: b.id))
+        XCTAssertFalse(retried(g, clock, b))
+    }
+
+    /// Independent re-review #3 — a known call's stop (held, or already left) refuses no event running now, whenever
+    /// it started: the event whose meeting the recording was is refused by its occurrence (the app's stop), and the
+    /// call watch keeps a held call from being any event's. Refusing it here left B unrecorded after an unrelated call
+    /// was stopped.
+    /// The event here began before this recording, which is another call's (the recording's own event is refused by
+    /// its occurrence at the app's stop, not by the gate: final re-review P2 2).
+    func testAStopByHandOfAKnownCallRefusesNoEventRunningNow() {
+        let clock = Clock()
+        let g = gate(clock)
+        let ev = (id: "E2", title: "Planning")
+        tick(g, clock, call: "Google Meet", seconds: 600, recording: true, inProgress: ev)
+        g.stoppedByHand(callKnown: true)
+        XCTAssertFalse(g.isDeclined(eventID: ev.id))
+        XCTAssertTrue(retried(g, clock, ev), "the person joined the event's own call")
+    }
+
     /// The next event's start is a new meeting, held call or not.
     func testTheNextEventStillStartsAfterAStop() {
         let (g, clock) = stoppedMeet()
@@ -394,9 +454,9 @@ final class ManualStopReachesTheGateTests: XCTestCase {
     }
 
     func testAStopByHandHoldsTheCall() throws {
-        let stop = try body(of: "private func stopMeetingRecording(reason: String)", in: appDelegate(), length: 1800)
+        let stop = try body(of: "private func stopMeetingRecording(reason: String)", in: appDelegate(), length: 2600)
         XCTAssertTrue(stop.contains("let outcome = StopOutcome.of(stopReason: reason)"))
-        XCTAssertTrue(stop.contains("if outcome == .refusal {\n            MeetingAutoStartGate.shared.stoppedByHand()"),
+        XCTAssertTrue(stop.contains("if outcome == .refusal {\n            let callKnown = callWatch.stoppedByHand(generation: meetingRecorder.recordingGeneration, at: Date())\n            MeetingAutoStartGate.shared.stoppedByHand(callKnown: callKnown)"),
                       "only a stop by hand holds the call, and every one does")
         // The outcome itself: every hand stop is a refusal (`StopOutcomeTests`).
         XCTAssertEqual(StopOutcome.of(stopReason: "card-tap-stop"), .refusal)

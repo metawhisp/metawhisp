@@ -20,7 +20,13 @@ final class PracticeRecorderTests: XCTestCase {
     private var dictation: TranscriptionCoordinator!
     private var capture: CaptureArbiter!
 
+    /// Codex app review 1, P2 11 — a pause left in this process's defaults would send the practice to an on-device
+    /// engine these tests do not have, and a failure test would pass without transcribing: none stands here.
+    private var savedPause: CloudDictationPause.Mark?
+
     override func setUpWithError() throws {
+        savedPause = CloudDictationPause.mark
+        CloudDictationPause.mark = nil
         savedEngine = AppSettings.shared.transcriptionEngine
         savedAutoSubmit = AppSettings.shared.autoSubmit
         AppSettings.shared.transcriptionEngine = "cloud"   // the spy engine stands in for the cloud one
@@ -44,6 +50,7 @@ final class PracticeRecorderTests: XCTestCase {
 
     override func tearDownWithError() throws {
         engine.finish()
+        CloudDictationPause.mark = savedPause
         AppSettings.shared.transcriptionEngine = savedEngine
         AppSettings.shared.autoSubmit = savedAutoSubmit
     }
@@ -92,6 +99,7 @@ final class PracticeRecorderTests: XCTestCase {
         practice.toggle()
         settle(practice)
         guard case .failed = practice.phase else { return XCTFail("\(practice.phase)") }
+        XCTAssertEqual(engine.billed.count, 1, "the failure is the engine's, not a missing engine")
         try assertNothingLeftThePractice()
     }
 
@@ -208,13 +216,14 @@ final class PracticeRecorderTests: XCTestCase {
         XCTAssertEqual(microphone.stops, stops + 1, "stopped, and the follow with it")
     }
 
-    /// A practice is never counted against the Pro minutes.
-    func testThePracticeIsNotBilled() {
+    /// TASK-26 — a practice is sent as a dictation. The server counts all it transcribes (a client's flag no longer
+    /// makes audio free), and audio flagged as a meeting's is refused on the $5 plan, so the practice is a dictation.
+    func testThePracticeIsSentAsADictation() {
         let practice = practice()
         practice.toggle()
         practice.toggle()
         settle(practice)
-        XCTAssertEqual(engine.billed, [false])
+        XCTAssertEqual(engine.billed, [true])
     }
 
     // MARK: - No speech

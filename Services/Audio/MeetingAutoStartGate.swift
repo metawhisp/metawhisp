@@ -144,7 +144,13 @@ final class MeetingAutoStartGate {
     /// - parameter calendarEventInProgress: a non-allday event that is running
     ///   right now, whether or not it just started.
     /// - parameter isRecording: whether a meeting is already being recorded —
-    ///   nothing is proposed on top of one.
+    ///   nothing is proposed on top of one. An event starting meanwhile is
+    ///   noted, one attempt spent: it starts later only with the person in its
+    ///   call (TASK-46, owner D3, 2026-12-08: B is recorded only if the user
+    ///   came to it).
+    /// - parameter eventCallInFront: the person is in the running event's own
+    ///   call (`CalendarAutoStartRetry.inEventsCall`); nil when not known, and
+    ///   any call in front counts, as before.
     /// - parameter practiceHoldsCapture: the onboarding practice has the
     ///   microphone, so a meeting would be refused. Nothing is proposed and
     ///   nothing is spent — not an event's boundary, not one of its attempts —
@@ -161,14 +167,24 @@ final class MeetingAutoStartGate {
     /// nothing until each has been out of front for `heldCallRelease`, and the
     /// event running now is not retried. Another call, and the next event's
     /// start, still fire.
-    func stoppedByHand() {
+    ///
+    /// TASK-46 — a stop by hand is about the stopped call, not an event (owner
+    /// D3: an event waits for its own call). With that call known to the call
+    /// watch (`callKnown`: held while the person stays in it, where no event's
+    /// retry takes it — `RecordingCallWatch.lastCallHeld` — or already left),
+    /// the event running now is not refused; the event whose meeting the
+    /// recording was is refused by its occurrence at the app's stop. Not known
+    /// (no audio data, a recording started by hand, no call seen): nothing
+    /// tells that call from the event's, and the event is refused as before
+    /// (independent review of I46-5c6, #2, and its re-review, #3).
+    func stoppedByHand(callKnown: Bool = false) {
         let t = now()
         let recent = lastInFront.filter { t.timeIntervalSince($0.value) < Self.heldCallRelease }.keys
         for name in inFrontWhileRecording.union(recent) {
             heldCalls.insert(name)
             lastInFront[name] = t
         }
-        if let eventInProgress { decline(eventID: eventInProgress) }
+        if let eventInProgress, !callKnown { decline(eventID: eventInProgress) }
         reset()
         NSLog("[AutoStartGate] stopped by hand — %@ will not start itself until out of front for %d min",
               heldCalls.isEmpty ? "no call" : heldCalls.sorted().joined(separator: ", "),
@@ -212,6 +228,20 @@ final class MeetingAutoStartGate {
         heldCalls.contains(callName)
     }
 
+    /// TASK-46 — the person moved to another call during a recording (`CallChangeTracker`): the recording of the call
+    /// left ends, and the new call starts only as a call in front would (review S2 #12) — not a call stopped by hand
+    /// and still held, not the window in front once its empty starts are spent. `inFront`: the new call is the window
+    /// in front (a call app's call may change away from front).
+    func mayStartChangedCall(_ callName: String?, inFront: Bool) -> Bool {
+        if let callName, heldCalls.contains(callName) { return false }
+        return !(inFront && frontIsSpent)
+    }
+
+    /// The person turned this event off by hand, or it was recorded already: no start is named after it.
+    func isDeclined(eventID: String) -> Bool {
+        declinedEvents.contains(eventID)
+    }
+
     /// The practice took the microphone during this event's countdown and the
     /// recorder refused the start: the attempt is given back. Only the person
     /// and an attempt that ran may spend an event's retries.
@@ -228,7 +258,8 @@ final class MeetingAutoStartGate {
         calendarEventInProgress: (id: String, title: String)?,
         isRecording: Bool,
         practiceHoldsCapture: Bool,
-        callObserved: Bool = true
+        callObserved: Bool = true,
+        eventCallInFront: Bool? = nil
     ) -> Decision {
         // The cooldown is time spent NOT recording. Counting through a meeting
         // made the wait expire while it ran, so a stop was followed instantly
@@ -251,6 +282,19 @@ final class MeetingAutoStartGate {
             return .idle
         }
 
+        // TASK-46 — a recording runs until its call ends (owner D1): nothing is
+        // proposed on top of it. An event starting now is noted and its attempt
+        // spent, so afterwards it starts only with the person in its call (D3).
+        if isRecording {
+            if let ev = calendarEventNow, ev.id != lastCalendarEventID {
+                lastCalendarEventID = ev.id
+                noteCalendarAttempt(ev.id)
+                NSLog("[AutoStartGate] %@ started while a meeting records — it starts only if its call is joined",
+                      ev.id)
+            }
+            return .idle
+        }
+
         // Calendar trumps everything. Fire once per boundary.
         if let ev = calendarEventNow, ev.id != lastCalendarEventID {
             lastCalendarEventID = ev.id
@@ -266,7 +310,7 @@ final class MeetingAutoStartGate {
                                               isRecording: isRecording,
                                               eventInProgress: true,
                                               declined: declinedEvents.contains(ev.id),
-                                              callInFront: callName != nil) {
+                                              callInFront: eventCallInFront ?? (callName != nil)) {
             noteCalendarAttempt(ev.id)
             NSLog("[AutoStartGate] retrying %@ — attempt %d of %d, nothing is recording",
                   ev.title, calendarAttempts[ev.id] ?? 0, CalendarAutoStartRetry.maxAttempts)

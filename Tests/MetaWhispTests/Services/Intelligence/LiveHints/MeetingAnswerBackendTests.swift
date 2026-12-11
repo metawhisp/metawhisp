@@ -103,14 +103,46 @@ final class MeetingAnswerBackendTests: XCTestCase {
         XCTAssertEqual(harness.ownKey.requests.count, 1, "the own key did not answer")
     }
 
+    /// TASK-30 — a Pro user who picked their own provider in Settings gets it,
+    /// though the Pro route could answer.
+    func testAProUserWhoPickedTheirOwnProviderGetsIt() async {
+        let harness = makeAnswerHarness()
+        harness.pro.isAvailable = true
+        harness.ownKey.isAvailable = true
+        harness.routes.prefersPro = { false }
+
+        await appendThemLine(harness.transcript, text: "shall we ship on Friday?", from: 0)
+        await harness.service.themLineEnded(themLine(text: "shall we ship on Friday?", from: 0))
+        await harness.waitForRequests(1)
+        await harness.waitUntilIdle()
+
+        XCTAssertEqual(harness.pro.requests.count, 0, "Pro answered although the user picked their own provider")
+        XCTAssertEqual(harness.ownKey.requests.count, 1, "the user's provider did not answer")
+    }
+
+    /// Codex review 1, P1: a license key kept on the Mac after Pro ended is not Pro. Live hints then skip the Pro
+    /// route, as every other feature does. TASK-26: the plan says whether the key has AI — $15 or legacy Pro, not $5.
+    func testALicenseKeyWithoutProIsNotTheProRoute() {
+        let license = LicenseService.shared
+        let saved = (license.plan, license.isPro, license.hasCloudDictation, license.licenseKey)
+        defer { (license.plan, license.isPro, license.hasCloudDictation, license.licenseKey) = saved }
+        license.licenseKey = "LICENSE-1"
+        (license.plan, license.isPro, license.hasCloudDictation) = (nil, false, false)
+        XCTAssertFalse(ProAnswerRoute().isAvailable, "free")
+        (license.plan, license.isPro, license.hasCloudDictation) = ("transcription", false, true)
+        XCTAssertFalse(ProAnswerRoute().isAvailable, "$5")
+        (license.plan, license.isPro, license.hasCloudDictation) = ("full", true, true)
+        XCTAssertTrue(ProAnswerRoute().isAvailable, "$15")
+    }
+
     /// The own key goes through the OpenAI service, which refuses an empty key
     /// before it reaches the network.
     func testTheOwnKeyGoesThroughTheOpenAIService() async {
         do {
             _ = try await OwnKeyAnswerRoute.liveCompletion(system: "the system",
                                                            user: "the user",
-                                                           apiKey: "",
-                                                           provider: .openai)
+                                                           setup: OwnKeySetup(provider: .openai, key: "",
+                                                                              model: "gpt-4o-mini"))
             XCTFail("the live completion took an empty key")
         } catch {
             // The service refused the key; no request was made.
@@ -120,9 +152,8 @@ final class MeetingAnswerBackendTests: XCTestCase {
     /// The own key runs under a deadline, and a reply that comes too late is
     /// dropped.
     func testTheOwnKeyRunsUnderADeadline() async throws {
-        let route = OwnKeyAnswerRoute(apiKey: { "a-key" },
-                                      provider: { .openai },
-                                      complete: { _, _, _, _ in
+        let route = OwnKeyAnswerRoute(setup: { OwnKeySetup(provider: .openai, key: "a-key", model: "test-model") },
+                                      complete: { _, _, _ in
                                           try await Task.sleep(nanoseconds: 300_000_000)
                                           return "**Too late.**"
                                       })
@@ -136,17 +167,16 @@ final class MeetingAnswerBackendTests: XCTestCase {
     /// The own key route takes the provider the settings name.
     func testTheOwnKeyRouteTakesTheProviderAndTheKey() async throws {
         let seen = SeenBox<String>()
-        let route = OwnKeyAnswerRoute(apiKey: { "a-key" },
-                                      provider: { .cerebras },
-                                      complete: { _, _, key, provider in
-                                          seen.append("\(key)|\(provider.rawValue)")
+        let route = OwnKeyAnswerRoute(setup: { OwnKeySetup(provider: .cerebras, key: "a-key", model: "test-model") },
+                                      complete: { _, _, setup in
+                                          seen.append("\(setup.key)|\(setup.provider.rawValue)|\(setup.model)")
                                           return "**The answer.**"
                                       })
 
         let reply = try await route.answer(system: "the system", user: "the user", deadlineMs: 6_000, stopToken: LiveHintsStopToken())
 
         XCTAssertEqual(reply.status, 200)
-        XCTAssertEqual(seen.values, ["a-key|cerebras"])
+        XCTAssertEqual(seen.values, ["a-key|cerebras|test-model"])
     }
 
     // MARK: - The local model

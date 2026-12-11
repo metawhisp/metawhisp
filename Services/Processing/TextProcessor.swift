@@ -19,11 +19,6 @@ final class TextProcessor {
     private let llm = OpenAIService()
     private let settings = AppSettings.shared
 
-    /// Resolve the active LLM provider.
-    private var provider: LLMProvider {
-        LLMProvider(rawValue: settings.llmProvider) ?? .openai
-    }
-
     /// Whether text processing is configured (not raw mode).
     var needsProcessing: Bool {
         allowedMode() != .raw
@@ -92,8 +87,8 @@ final class TextProcessor {
         let mode = resolveMode(place: place)
         let translateTo = translate ? settings.translateTo : ""
 
-        NSLog("[TextProcessor] mode=%@, translate=%@, translateTo='%@', apiKeyLen=%d",
-              mode.rawValue, translate ? "YES" : "NO", translateTo, settings.openaiKey.count)
+        NSLog("[TextProcessor] mode=%@, translate=%@, translateTo='%@'",
+              mode.rawValue, translate ? "YES" : "NO", translateTo)
 
         // Raw + no translation → apply text style only
         if mode == .raw && translateTo.isEmpty {
@@ -111,78 +106,34 @@ final class TextProcessor {
             if translateTo.isEmpty { return (result, true) }
         }
 
-        // Step 2: Structured or Translation → route to an LLM.
-        let isPro = LicenseService.shared.isPro
-        let licenseKey = LicenseService.shared.licenseKey
-        let route = Self.resolveRoute(
-            localReady: LocalLLMService.shared.isReady,
-            isPro: isPro,
-            hasLicenseKey: licenseKey != nil
-        )
-
-        // ITER-051 F1.1 — local-first: the Settings copy promises structured
-        // text / translation run on-device when a local model is active, and
-        // until now this path silently ignored it (free keyless users got a
-        // noAPIKey throw and their RAW text pasted). Falls back to the cloud
-        // paths if the local call fails mid-flight (model unloaded, OOM).
-        // Review fix — LONG dictations (>6000 chars) prefer the cloud when one
-        // is available: the local path would either truncate the pasted text
-        // or grind through chunked processing; local-only users still get the
-        // full text via concat-chunking inside processLocally.
-        let cloudAvailable = (isPro && licenseKey != nil) || !settings.activeAPIKey.isEmpty
-        var processedLocally = false
-        if route == .local && result.count > 6000 && cloudAvailable {
-            NSLog("[TextProcessor] long dictation (%d chars) — routing to cloud over local", result.count)
-        } else if route == .local {
-            do {
-                result = try await processLocally(result, mode: mode, translateTo: translateTo, place: place)
-                processedLocally = true
-            } catch {
-                NSLog("[TextProcessor] ⚠️ local model failed (%@) — falling back to cloud path",
-                      error.localizedDescription)
-            }
-        }
-
-        if !processedLocally {
-            if isPro, let key = licenseKey {
-                // Pro → server proxy (no API key needed)
-                NSLog("[TextProcessor] PRO: Sending to server proxy, textLen=%d", result.count)
-                result = try await processViaProxy(text: result, mode: mode, translateTo: translateTo, place: place,
-                                                   licenseKey: key)
-            } else {
-                // Free → direct API call with own key
-                let apiKey = settings.activeAPIKey
-                let prov = provider
-                // Detect input language from text so we can pin the LLM's output
-                // language — same logic the Pro path applies via the worker. The
-                // global `transcriptionLanguage` setting is a UI pref, not the
-                // actual clip language, so we cannot trust it here either.
-                let detected = detectInputLanguage(result)
-                let systemPrompt = buildSystemPrompt(mode: mode, translateTo: translateTo, inputLanguage: detected,
-                                                     place: place)
-                NSLog("[TextProcessor] Calling %@: textLen=%d, lang=%@", prov.displayName, result.count, detected ?? "nil")
-                result = try await llm.complete(system: systemPrompt, user: result, apiKey: apiKey, provider: prov)
-            }
+        // Step 2: Structured or Translation → route to an LLM, the one route
+        // every feature uses (TASK-30). The local model runs only when no cloud
+        // route is set up; a long dictation is chunked inside processLocally.
+        switch TextRoute.current() {
+        case .local:
+            result = try await processLocally(result, mode: mode, translateTo: translateTo, place: place)
+        case .pro(let key):
+            NSLog("[TextProcessor] PRO: Sending to server proxy, textLen=%d", result.count)
+            result = try await processViaProxy(text: result, mode: mode, translateTo: translateTo, place: place,
+                                               licenseKey: key)
+        case .ownKey(let setup):
+            // Detect input language from text so we can pin the LLM's output
+            // language — same logic the Pro path applies via the worker. The
+            // global `transcriptionLanguage` setting is a UI pref, not the
+            // actual clip language, so we cannot trust it here either.
+            let detected = detectInputLanguage(result)
+            let systemPrompt = buildSystemPrompt(mode: mode, translateTo: translateTo, inputLanguage: detected,
+                                                 place: place)
+            NSLog("[TextProcessor] Calling %@: textLen=%d, lang=%@", setup.description, result.count, detected ?? "nil")
+            result = try await llm.complete(system: systemPrompt, user: result, setup: setup)
+        case .none:
+            throw ProcessingError.noAPIKey
         }
         // Apply text style settings (Pro only)
         if Self.textStyleApplies(to: mode) { result = applyTextStyle(result) }
 
         NSLog("[TextProcessor] ✅ Processed: %d chars", result.count)
         return (result, true)
-    }
-
-    // MARK: - LLM routing (ITER-051 F1.1)
-
-    /// Which engine handles structured cleanup / translation. Pure and static
-    /// so `TextProcessorRoutingTests` pins the priority: an active local model
-    /// wins over BOTH cloud paths — that is what the "Use local model for AI
-    /// features ... instead of through Pro proxy / API key" toggle promises.
-    enum LLMRoute { case local, proxy, direct }
-
-    nonisolated static func resolveRoute(localReady: Bool, isPro: Bool, hasLicenseKey: Bool) -> LLMRoute {
-        if localReady { return .local }
-        if isPro && hasLicenseKey { return .proxy }
-        return .direct
     }
 
     /// Run structured cleanup / translation through the on-device model with
@@ -196,8 +147,8 @@ final class TextProcessor {
 
         let out: String
         if text.count > 6000 {
-            // Local-only user with a long dictation (cloud would have won the
-            // route otherwise): transform-mode chunking — each chunk cleaned/
+            // Local-only user with a long dictation (a cloud route would have
+            // been chosen otherwise): transform-mode chunking — each chunk cleaned/
             // translated and JOINED, so the pasted text keeps its full length.
             out = try await LocalLLMService.shared.completeChunked(
                 system: systemPrompt, user: text,
@@ -386,6 +337,7 @@ final class TextProcessor {
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
             let bodyStr = String(data: data, encoding: .utf8) ?? ""
             NSLog("[TextProcessor] PRO ❌ HTTP %d — %@", http.statusCode, LLMRequestBody.proxyReason(data))
+            if let refusal = LLMRequestBody.planRefusal(status: http.statusCode, data: data) { throw ProcessingError.planRefused(refusal) }
             throw ProcessingError.apiError("Server error: HTTP \(http.statusCode)")
         }
 
@@ -396,9 +348,6 @@ final class TextProcessor {
 
     /// Translate arbitrary text (e.g., selected text from any app). Auto-detects direction.
     func translateOnly(_ text: String) async throws -> String {
-        let isPro = LicenseService.shared.isPro
-        let licenseKey = LicenseService.shared.licenseKey
-
         let targetCode = detectTargetLanguage(text)
         let langName = languageName(targetCode)
 
@@ -406,48 +355,36 @@ final class TextProcessor {
             + "Preserve brand names, product names, and proper nouns in their original form. "
             + "Return ONLY the translated text, no explanations or quotes."
 
-        // ITER-051 F1.1 — local-first, same routing as process(). Falls back
-        // to the cloud paths on any local failure.
-        let route = Self.resolveRoute(
-            localReady: LocalLLMService.shared.isReady,
-            isPro: isPro,
-            hasLicenseKey: licenseKey != nil
-        )
-        // Review fix — long selections prefer the cloud when available (same
-        // rule as process()); local-only users get transform-mode chunking.
-        NSLog("[TextProcessor] translateOnly START: textLen=%d, target=%@, route=%@", text.count, targetCode, "\(route)")
-        let cloudAvailable = (isPro && licenseKey != nil) || !settings.activeAPIKey.isEmpty
-        if route == .local && !(text.count > 6000 && cloudAvailable) {
-            do {
-                NSLog("[TextProcessor] translateOnly LOCAL: target=%@ (%@), textLen=%d", targetCode, langName, text.count)
-                let out: String
-                if text.count > 6000 {
-                    out = try await LocalLLMService.shared.completeChunked(
-                        system: prompt, user: text,
-                        maxTokensPerChunk: 1536, concatPartials: true)
-                } else {
-                    // Same input-proportional budget as processLocally.
-                    let tokenBudget = min(1536, max(256, text.count / 2))
-                    out = try await LocalLLMService.shared.completeBlocking(
-                        system: prompt, user: text, maxUserChars: 6000, maxTokens: tokenBudget)
-                }
-                let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty { return trimmed }
-                NSLog("[TextProcessor] ⚠️ local translate returned empty — falling back to cloud")
-            } catch {
-                NSLog("[TextProcessor] ⚠️ local translate failed (%@) — falling back to cloud", error.localizedDescription)
+        // TASK-30 — the one route every feature uses, as process() does.
+        let route = TextRoute.current()
+        NSLog("[TextProcessor] translateOnly START: textLen=%d, target=%@, route=%@", text.count, targetCode, route.name)
+        switch route {
+        case .local:
+            NSLog("[TextProcessor] translateOnly LOCAL: target=%@ (%@), textLen=%d", targetCode, langName, text.count)
+            let out: String
+            if text.count > 6000 {
+                out = try await LocalLLMService.shared.completeChunked(
+                    system: prompt, user: text,
+                    maxTokensPerChunk: 1536, concatPartials: true)
+            } else {
+                // Same input-proportional budget as processLocally.
+                let tokenBudget = min(1536, max(256, text.count / 2))
+                out = try await LocalLLMService.shared.completeBlocking(
+                    system: prompt, user: text, maxUserChars: 6000, maxTokens: tokenBudget)
             }
-        }
-
-        if isPro, let key = licenseKey {
+            let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { throw ProcessingError.apiError("Local model returned empty output") }
+            return trimmed
+        case .pro(let key):
             return try await processViaProxy(text: text, mode: .raw, translateTo: targetCode, licenseKey: key)
+        case .ownKey(let setup):
+            NSLog("[TextProcessor] translateOnly via %@: target=%@ (%@), textLen=%d", setup.description, targetCode, langName, text.count)
+            let result = try await llm.complete(system: prompt, user: text, setup: setup)
+            NSLog("[TextProcessor] translateOnly done: %d chars", result.count)
+            return result
+        case .none:
+            throw ProcessingError.noAPIKey
         }
-
-        let prov = provider
-        NSLog("[TextProcessor] translateOnly via %@: target=%@ (%@), textLen=%d", prov.displayName, targetCode, langName, text.count)
-        let result = try await llm.complete(system: prompt, user: text, apiKey: settings.activeAPIKey, provider: prov)
-        NSLog("[TextProcessor] translateOnly done: %d chars", result.count)
-        return result
     }
 
     /// Detect the dominant language of a piece of text using NLLanguageRecognizer.

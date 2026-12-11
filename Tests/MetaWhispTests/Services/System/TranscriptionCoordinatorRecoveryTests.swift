@@ -55,6 +55,16 @@ final class TranscriptionCoordinatorRecoveryTests: XCTestCase {
                       "Expected .wav extension, got: \(path)")
     }
 
+    /// Codex app review, P1 1 — two recordings kept in the same second are two files: a meeting's chunks refused one
+    /// after another used to write over each other.
+    func test_saveSamplesAsWav_twoInTheSameSecondAreTwoFiles() throws {
+        let urls = (0..<3).compactMap { _ in TranscriptionCoordinator.saveSamplesAsWav(silence(seconds: 1)) }
+        defer { urls.forEach { try? FileManager.default.removeItem(at: $0) } }
+        XCTAssertEqual(urls.count, 3)
+        XCTAssertEqual(Set(urls).count, 3)
+        XCTAssertTrue(urls.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+    }
+
     /// The owner's app keeps its Recovery folder where support docs and
     /// audit-daily.sh look (…/MetaWhisp/Recovery); any other bundle gets its own.
     func test_recoveryDirectory_followsTheAppIdentity() {

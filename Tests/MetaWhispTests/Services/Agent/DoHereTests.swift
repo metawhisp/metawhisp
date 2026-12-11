@@ -1,3 +1,4 @@
+import ApplicationServices
 import XCTest
 @testable import MetaWhisp
 
@@ -187,6 +188,20 @@ final class DoHereTests: XCTestCase {
         XCTAssertEqual(none.count, 1)
     }
 
+    func testAWebPageDoesNotBecomeANativeWindowIfItsAreaDisappearsOnARecheck() async {
+        let element = AXUIElementCreateApplication(pid)
+        let web = HereNode(role: "AXWindow", children: [HereNode(role: "AXWebArea")], element: element)
+        let empty = HereNode(role: "AXWindow", children: [HereNode(role: "AXTextArea")], element: element)
+        let reads = Reads()
+        let look = await DoHere.read(pid, every: .milliseconds(5), within: .milliseconds(250)) { _ in
+            reads.next() == 1 ? web : empty
+        }
+
+        XCTAssertGreaterThan(reads.count, 1)
+        XCTAssertEqual(look?.fields.count, 0)
+        guard case .unknown? = look?.surface else { return XCTFail("A known web area must prevent correction") }
+    }
+
     // MARK: - The window the user looks at
 
     /// The last app the user activated that is not MetaWhisp: the browser they were in when they spoke, or the
@@ -205,6 +220,16 @@ final class DoHereTests: XCTestCase {
         trail.activated(own)
         trail.activated(own)
         XCTAssertEqual(trail.last, 300)
+    }
+
+    func testTheFrontAppAtSendWinsWhenTheActivationNoticeHasNotArrived() {
+        var trail = UserWindow.Trail(own: 100)
+        XCTAssertEqual(trail.target(atSend: 250), 250)
+
+        trail.activated(200)
+        XCTAssertEqual(trail.target(atSend: 250), 250)
+        XCTAssertEqual(trail.target(atSend: 100), 200)
+        XCTAssertNil(trail.target(atSend: nil))
     }
 }
 

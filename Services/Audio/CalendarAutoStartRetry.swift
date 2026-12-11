@@ -39,6 +39,27 @@ enum CalendarAutoStartRetry {
     ///   runs — if the window is not active, do not try". An attempt that ran and heard nothing is tried again
     ///   only while the person is in the call; an event that never ran (its attempt given back, `attempts == 0`) is
     ///   a first start and needs no window.
+    /// TASK-46 — the person is in this event's call (owner D3: B is recorded only once the user is in B's call).
+    /// A call in front (`RecordingCallWatch.frontCall`: a browser's room, or a call app's own call), joined (its app
+    /// plays the others; nil without audio data), not the call the person stopped by hand while they stay in it
+    /// (`endedCallHeld`), and:
+    /// - for an event with a call link, that link's room. A call app shows no room: its own call stands for a link it
+    ///   hosts (a Zoom link joined in the Zoom app), any but the call that just ended;
+    /// - for one without, any call but the one that just ended (its tab stays open after the call).
+    static func inEventsCall(callInFront: Bool, frontCall: String?, eventRooms: Set<String>,
+                             endedCall: String?, endedCallHeld: Bool, joined: Bool?) -> Bool {
+        guard callInFront, joined != false else { return false }
+        guard let frontCall else { return eventRooms.isEmpty }
+        if endedCallHeld, frontCall == endedCall { return false }
+        if frontCall.hasPrefix(CallMicState.nativePrefix) {
+            let app = String(frontCall.dropFirst(CallMicState.nativePrefix.count).prefix { $0 != "#" })
+            guard eventRooms.isEmpty || eventRooms.contains(where: { CallIdentity.isJoined($0, inApp: app) })
+            else { return false }
+            return frontCall != endedCall
+        }
+        return eventRooms.isEmpty ? frontCall != endedCall : eventRooms.contains(frontCall)
+    }
+
     static func shouldRetry(attempts: Int, ticksSinceLast: Int,
                             isRecording: Bool, eventInProgress: Bool,
                             declined: Bool, callInFront: Bool) -> Bool {

@@ -172,10 +172,12 @@ final class PracticeRecorder: ObservableObject {
                 // A screen gone or an attempt dropped while the speech was looked for asks the recognizer nothing.
                 guard self?.attempt == mine else { return }
                 do {
+                    // TASK-26 — a practice is a dictation: the server counts it as one on any paid plan (meeting
+                    // audio, count_usage=false, is the $15 plan's alone).
                     let result = try await engine.transcribe(
                         audioSamples: speech, language: language,
                         promptWords: TranscriptionLanguageResolver.enginePromptWords(language: language),
-                        countUsage: false)
+                        countUsage: true)
                     outcome = Self.outcome(of: result, rms: rms)
                 } catch {
                     outcome = .failed(error.localizedDescription)

@@ -109,12 +109,10 @@ final class TaskExtractor: ObservableObject {
         guard let container = modelContainer else { return .retryLater }
 
         // ITER-081 — the route is chosen once: the prompt is sized for it and
-        // sent to it.
-        let route = ExtractionRoute.current(localReady: LocalLLMService.shared.isReady,
-                                            isPro: LicenseService.shared.isPro,
-                                            licenseKey: LicenseService.shared.licenseKey)
-        if route == .byok, settings.activeAPIKey.isEmpty {
-            NSLog("[TaskExtractor] No API key — skipping")
+        // sent to it. TASK-30 — by the one rule every feature uses.
+        let route = TextRoute.current()
+        if route == .none {
+            NSLog("[TaskExtractor] No model to send to — skipping")
             return .retryLater
         }
 
@@ -173,7 +171,7 @@ final class TaskExtractor: ObservableObject {
         let drafts: [TaskItem]
     }
 
-    func suggest(conversationId: UUID, in ctx: ModelContext, route: ExtractionRoute, now: Date,
+    func suggest(conversationId: UUID, in ctx: ModelContext, route: TextRoute, now: Date,
                  complete: (_ system: String, _ user: String) async throws -> String) async throws -> SuggestionPass {
         // AUD-035 — the WHOLE conversation (uncapped, recording order) via the shared, AUD-016-tested helper.
         let items = StructuredGenerator.fetchHistoryItems(conversationId: conversationId, in: ctx)
@@ -249,19 +247,19 @@ final class TaskExtractor: ObservableObject {
     }
 
     /// The model call on the chosen route.
-    private func complete(system: String, user: String, route: ExtractionRoute) async throws -> String {
+    private func complete(system: String, user: String, route: TextRoute) async throws -> String {
         switch route {
         case .local:
-            // ITER-039 — local LLM takes priority when loaded.
             return try await LocalLLMService.shared.completeBlocking(
                 system: system, user: user,
                 maxUserChars: 6000, maxTokens: Self.localAnswerTokens   // F1.2: the input budget stays 6000
             )
         case .pro(let licenseKey):
             return try await callProProxy(system: system, user: user, licenseKey: licenseKey)
-        case .byok:
-            let provider = LLMProvider(rawValue: settings.llmProvider) ?? .openai
-            return try await llm.complete(system: system, user: user, apiKey: settings.activeAPIKey, provider: provider)
+        case .ownKey(let setup):
+            return try await llm.complete(system: system, user: user, setup: setup)
+        case .none:
+            throw ProcessingError.noAPIKey
         }
     }
 
@@ -330,7 +328,7 @@ final class TaskExtractor: ObservableObject {
         existing: [TaskItem],
         startedAt: Date,
         source: TaskCandidateRules.Source,
-        route: ExtractionRoute,
+        route: TextRoute,
         now: Date = Date(),
         timeZone: TimeZone = .current
     ) -> String {
@@ -547,7 +545,7 @@ final class TaskExtractor: ObservableObject {
 
     /// Internal (not private) so the opt-in replay (`TaskSuggestionReplayTests`) sends exactly what the app sends.
     func callProProxy(system: String, user: String, licenseKey: String) async throws -> String {
-        let request = try ExtractionRoute.proAdviceRequest(system: system, user: user, licenseKey: licenseKey,
+        let request = try TextRoute.proAdviceRequest(system: system, user: user, licenseKey: licenseKey,
                                                            tier: Self.llmTier, serviceId: Self.llmServiceId)
         let (data, response) = try await URLSession.shared.data(for: request)
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
@@ -561,8 +559,6 @@ final class TaskExtractor: ObservableObject {
     // MARK: - Access check
 
     private var hasLLMAccess: Bool {
-        !settings.activeAPIKey.isEmpty
-            || LicenseService.shared.isPro
-            || LocalLLMService.shared.isReady
+        TextRoute.current() != .none
     }
 }

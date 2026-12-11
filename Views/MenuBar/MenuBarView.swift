@@ -116,7 +116,8 @@ struct MenuBarView: View {
 
     @ViewBuilder
     private var meetingStrip: some View {
-        if settings.meetingRecordingEnabled {
+        // One that runs keeps its Stop, whatever the plan is by now (TASK-26).
+        if settings.meetingsOn || meetingRecorder.isRecording {
             VStack(spacing: 0) {
                 HStack(spacing: 6) {
                     if meetingRecorder.isRecording {
@@ -243,7 +244,7 @@ struct MenuBarView: View {
     /// (spec://intelligence/FEAT-0002#ui-indicator)
     @ViewBuilder
     private var screenContextStrip: some View {
-        if settings.screenContextEnabled && screenContext.isActive {
+        if settings.screenContextOn && screenContext.isActive {
             HStack(spacing: 6) {
                 Image(systemName: "eye")
                     .font(.system(size: 9))

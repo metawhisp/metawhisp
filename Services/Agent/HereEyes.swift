@@ -20,6 +20,8 @@ struct HereNode: @unchecked Sendable {
     var children: [HereNode] = []
     /// The live element; nil in a node made by hand.
     var element: AXUIElement? = nil
+    /// The window read finished without missing an element's role or descendants.
+    var readComplete = true
 }
 
 /// A field the hands may fill: the words that name it, its role, and its element.
@@ -32,9 +34,16 @@ struct HereField: @unchecked Sendable {
 /// What the eyes saw of a window: the fields to fill, in the page's order, and the page as a field's writer reads
 /// it — its title and its words.
 struct HereLook: @unchecked Sendable {
+    enum Surface {
+        case unknown
+        case webPage
+        case windowWithoutWebForm(UserWindowRef)
+    }
+
     let fields: [HereField]
     let title: String
     let text: String
+    var surface: Surface = .unknown
 }
 
 /// What the eyes turn on in an app to see its pages, and turn off again after the fill (2026-10-13): asked with
@@ -107,7 +116,14 @@ enum HereEyes {
     /// eyes Chrome's own toolbar pop-ups before Chrome showed its page — so the read never waited for the page — and
     /// it would give them a chat's composer or a search box of any app in front.
     static func look(at window: HereNode) -> HereLook {
-        guard let area = webArea(in: window) else { return HereLook(fields: [], title: words(window.title) ?? "", text: "") }
+        guard let area = webArea(in: window) else {
+            var look = HereLook(fields: [], title: words(window.title) ?? "", text: "")
+            if window.role == "AXWindow", window.readComplete, !window.children.isEmpty, let element = window.element,
+               !hasSecureField(window) {
+                look.surface = .windowWithoutWebForm(UserWindowRef(element: element))
+            }
+            return look
+        }
         var fields: [HereField] = []
         var texts: [String] = []
         func visit(_ node: HereNode, chain: [(parent: HereNode, index: Int)]) {
@@ -125,7 +141,12 @@ enum HereEyes {
         }
         visit(area, chain: [])
         let title = words(area.title) ?? words(area.description) ?? words(window.title) ?? ""
-        return HereLook(fields: fields, title: title, text: String(texts.joined(separator: "\n").prefix(maxText)))
+        return HereLook(fields: fields, title: title, text: String(texts.joined(separator: "\n").prefix(maxText)),
+                        surface: .webPage)
+    }
+
+    private static func hasSecureField(_ node: HereNode) -> Bool {
+        node.subrole == "AXSecureTextField" || node.children.contains(where: hasSecureField)
     }
 
     /// A field the hands may fill: enabled, no secret field, holding nothing yet.
@@ -208,7 +229,11 @@ enum HereEyes {
                                   main: element(app, kAXMainWindowAttribute), windows: elements(app, kAXWindowsAttribute))
         else { return nil }
         var left = maxNodes
-        return node(window, depth: 0, left: &left, until: Date().addingTimeInterval(readTime))
+        var complete = true
+        let deadline = Date().addingTimeInterval(readTime)
+        var root = node(window, depth: 0, left: &left, until: deadline, complete: &complete)
+        root.readComplete = complete && Date() < deadline
+        return root
     }
 
     private static let attributesRead: [String] = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute,
@@ -216,15 +241,19 @@ enum HereEyes {
                                          kAXEnabledAttribute, kAXChildrenAttribute,
                                          kAXPlaceholderValueAttribute as String]
 
-    private static func node(_ element: AXUIElement, depth: Int, left: inout Int, until end: Date) -> HereNode {
+    private static func node(_ element: AXUIElement, depth: Int, left: inout Int, until end: Date,
+                             complete: inout Bool) -> HereNode {
         left -= 1
         var values: CFArray?
-        _ = AXUIElementCopyMultipleAttributeValues(element, attributesRead as CFArray, AXCopyMultipleAttributeOptions(rawValue: 0),
-                                                   &values)
+        let status = AXUIElementCopyMultipleAttributeValues(element, attributesRead as CFArray,
+                                                            AXCopyMultipleAttributeOptions(rawValue: 0), &values)
         let got = (values as? [AnyObject]) ?? []
         func at(_ index: Int) -> AnyObject? { index < got.count ? got[index] : nil }
         var node = HereNode(role: at(0) as? String ?? "")
         node.subrole = at(1) as? String
+        if status != .success || node.role.isEmpty || (node.subrole == nil && !attributeIsAbsent(at(1))) {
+            complete = false
+        }
         node.title = bounded(at(2) as? String)
         node.description = bounded(at(3) as? String)
         node.value = bounded(at(4) as? String)
@@ -240,12 +269,31 @@ enum HereEyes {
             node.pressable = ((actions as? [String]) ?? []).contains(kAXPressAction)
         }
         node.element = element
-        guard depth < maxDepth, let children = at(7) as? [AXUIElement] else { return node }
+        guard let children = at(7) as? [AXUIElement] else {
+            if !attributeIsAbsent(at(7)) { complete = false }
+            return node
+        }
+        if depth >= maxDepth, !children.isEmpty {
+            complete = false
+            return node
+        }
         for child in children {
-            guard left > 0, Date() < end else { break }
-            node.children.append(self.node(child, depth: depth + 1, left: &left, until: end))
+            guard left > 0, Date() < end else {
+                complete = false
+                break
+            }
+            node.children.append(self.node(child, depth: depth + 1, left: &left, until: end, complete: &complete))
         }
         return node
+    }
+
+    private static func attributeIsAbsent(_ value: AnyObject?) -> Bool {
+        if value is NSNull { return true }
+        guard let value, CFGetTypeID(value) == AXValueGetTypeID() else { return false }
+        let axValue = value as! AXValue
+        guard AXValueGetType(axValue) == .axError else { return false }
+        var error = AXError.failure
+        return AXValueGetValue(axValue, .axError, &error) && (error == .noValue || error == .attributeUnsupported)
     }
 
     private static func element(_ of: AXUIElement, _ attribute: String) -> AXUIElement? {

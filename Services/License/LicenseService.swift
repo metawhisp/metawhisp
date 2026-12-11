@@ -17,10 +17,23 @@ final class LicenseService: ObservableObject {
         return uuid
     }()
 
+    /// TASK-26 — every paid feature is open: Full ($15) or legacy Pro. Transcription ($5) is not Pro in this sense;
+    /// it opens cloud dictation only (`hasCloudDictation`). Set with the plan, from the server's license (`applyPlan`).
     @Published var isPro: Bool = false
+    /// TASK-26 — dictation may go to the cloud through the Pro proxy: any paid plan.
+    @Published var hasCloudDictation: Bool = false {
+        didSet { ScreenAndCalls.planIs(licensePlan) }
+    }
+    /// TASK-26 — the $15 plan's trial: Stripe says the subscription is trialing.
+    @Published var isTrial: Bool = false
     @Published var email: String?
-    @Published var licenseKey: String?
-    @Published var plan: String?
+    /// Another key's counts are not this one's (TASK-26).
+    @Published var licenseKey: String? {
+        didSet { if licenseKey != oldValue { usage = nil } }
+    }
+    @Published var plan: String? {
+        didSet { ScreenAndCalls.planIs(licensePlan) }
+    }
     /// A2 — the subscription's billing period, "year" or "month", from the session answer (server S2); nil until
     /// a session answer says it. Every license row says plan "pro", so the plan name cannot tell.
     @Published var billingInterval: String?
@@ -82,6 +95,7 @@ final class LicenseService: ObservableObject {
         // Restore from secure storage. An item that exists but can't be read is
         // a keychain problem, never a sign-out (ITER-075 step 0, US-0.4).
         let token = restoreFromKeychain()
+        ScreenAndCalls.planIs(licensePlan)   // TASK-26: known from here on, for what reads off the main actor
         let hasKey = licenseKey != nil && !(licenseKey?.isEmpty ?? true)
 
         // A1 — a restored Pro session was activated on this Mac before: the user's engine choice stays.
@@ -106,6 +120,8 @@ final class LicenseService: ObservableObject {
                 if let t = s.tokenForReverify(), !t.isEmpty {
                     await s.verify(token: t)
                 }
+                // TASK-26 — the counts too: a model is fetched before the cloud minutes run out.
+                await s.fetchUsage()
             }
         }
     }
@@ -147,12 +163,12 @@ final class LicenseService: ObservableObject {
             // on; with the flag off (default) this is exactly `key present` — today's
             // behaviour. `verify()` re-confirms with the server when online.
             let hasKey = licenseKey != nil && !(licenseKey?.isEmpty ?? true)
-            isPro = LicenseEntitlement.cachedProIsTrusted(
+            applyPlan(active: LicenseEntitlement.cachedProIsTrusted(
                 hasActiveKey: hasKey,
                 lastVerifiedAt: lastVerifiedAt,
                 now: Date(),
                 enforce: AppSettings.shared.enforceProEntitlementTTL
-            )
+            ))
         }
         return launch.verifyToken
     }
@@ -217,7 +233,8 @@ final class LicenseService: ObservableObject {
                 note(KeychainHelper.save(key: "com.metawhisp.proPlan", value: license.plan))
                 licenseKey = license.licenseKey
                 plan = license.plan
-                isPro = true
+                applyPlan(active: true)
+                isTrial = result.subscription?.status == "trialing"
                 note(recordVerified())   // LIC-1 — server confirmed active now
                 billingInterval = result.subscription?.interval
                 // Store subscription dates
@@ -330,15 +347,16 @@ final class LicenseService: ObservableObject {
 
     /// HTTP status of a license-key probe against `/api/usage` (-1 on network
     /// failure). AUD-025 — key rides in the Authorization header, not the URL.
-    private func probeLicenseKey(_ key: String) async -> Int {
-        guard let url = URL(string: "\(api)/api/usage") else { return -1 }
+    /// TASK-26 — with the answer's body: it says the plan (`adoptPlan`).
+    private func probeLicenseKey(_ key: String) async -> (status: Int, body: Data?) {
+        guard let url = URL(string: "\(api)/api/usage") else { return (-1, nil) }
         var req = URLRequest(url: url)
         req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         req.timeoutInterval = 10
         do {
-            let (_, resp) = try await URLSession.shared.data(for: req)
-            return (resp as? HTTPURLResponse)?.statusCode ?? -1
-        } catch { return -1 }
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            return ((resp as? HTTPURLResponse)?.statusCode ?? -1, data)
+        } catch { return (-1, nil) }
     }
 
     /// ITER-060.3 (Codex) — serialize verifications. The 12h timer and the
@@ -396,10 +414,14 @@ final class LicenseService: ObservableObject {
                 // key must never end in a logout (see licenseKeyFallbackAction).
                 if Self.shouldSignOutOnVerify(httpStatus: status),
                    let key = licenseKey, !key.isEmpty {
-                    let usageStatus = await probeLicenseKey(key)
+                    let request = usageRequest(key: key)
+                    let (usageStatus, usageBody) = await probeLicenseKey(key)
+                    // A sign-out, another account, the license activated again or a later answer meanwhile: this one
+                    // is late, and a late rejection signs nobody out (Codex app re-check).
+                    guard isCurrent(request) else { return }
                     switch Self.licenseKeyFallbackAction(usageStatus: usageStatus) {
                     case .keepCachedPro:
-                        isPro = true
+                        if let info = usageBody.flatMap(Self.parseUsage) { take(info, for: request) } else { setPlan(active: true) }
                         recordVerified()
                         NSLog("[License] Token rejected (HTTP %d) but license key is ACTIVE (usage %d) — Pro kept, stamp refreshed", status, usageStatus)
                         return
@@ -461,10 +483,11 @@ final class LicenseService: ObservableObject {
             email = result.email
 
             if let license = result.license, license.status == "active" {
-                isPro = true
-                recordVerified()   // LIC-1 — server confirmed active now
                 licenseKey = license.licenseKey
                 plan = license.plan
+                applyPlan(active: true)
+                isTrial = result.subscription?.status == "trialing"
+                recordVerified()   // LIC-1 — server confirmed active now
                 KeychainHelper.save(key: "com.metawhisp.licenseKey", value: license.licenseKey)
                 KeychainHelper.save(key: "com.metawhisp.proPlan", value: license.plan)
                 // A1 — a verification confirms an earlier activation: the user's engine choice stays.
@@ -496,15 +519,58 @@ final class LicenseService: ObservableObject {
     /// in `verify`'s catch block — which keeps existing state — is untouched.
     private func clearInactiveLicense() {
     NSLog("[License] Server says NOT subscribed — dropping Pro (was pro=%@, key=%@, stamp=%@)", isPro ? "YES" : "NO", (licenseKey?.isEmpty == false) ? "present" : "none", lastVerifiedAt == nil ? "never" : "set")
-        isPro = false
         licenseKey = nil
         plan = nil
+        applyPlan(active: false)
         billingInterval = nil
         renewalDate = nil
         cancelAtPeriodEnd = false
         clearVerified()   // LIC-1 — no active subscription → drop the verified stamp
         KeychainHelper.save(key: "com.metawhisp.licenseKey", value: "")
         KeychainHelper.save(key: "com.metawhisp.proPlan", value: "")
+    }
+
+    // MARK: - TASK-26 — the plan
+
+    /// The plan the license carries, with what it opens, set together: `isPro` for every paid feature (Full and legacy
+    /// Pro), `hasCloudDictation` for cloud dictation (any paid plan). `active`: the license is on now (the server
+    /// said so, or a cached one is still trusted).
+    func applyPlan(active: Bool) {
+        entitlementChanges += 1
+        setPlan(active: active)
+    }
+
+    /// A usage answer sets the plan too, and does not count as a write that makes other answers late: they are told
+    /// apart by when they were asked for (`UsageRequest`).
+    private func setPlan(active: Bool) {
+        let current = LicensePlan(serverPlan: plan, active: active)
+        isPro = current.fullAccess
+        hasCloudDictation = current.cloudDictation
+        if !active { isTrial = false }
+    }
+
+    /// The plan this Mac's account is on now.
+    var licensePlan: LicensePlan { LicensePlan(serverPlan: plan, active: hasCloudDictation) }
+
+    /// The key a paid AI route takes (Codex app review 1, P1 4): the license's, on a plan with AI — $15 or legacy Pro.
+    /// None on $5 or Free, so an AI feature takes the user's own key or the model on this Mac, never a refusal.
+    var aiKey: String? { Self.aiKey(plan: licensePlan, key: licenseKey) }
+
+    nonisolated static func aiKey(plan: LicensePlan, key: String?) -> String? {
+        guard plan.fullAccess, let key, !key.isEmpty else { return nil }
+        return key
+    }
+
+    /// Codex app review 1, P1 5 — the plan as the server says it in its answer to the license key (`/api/usage`): a
+    /// move to $5 or to $15 made since the sign-in is taken, and kept for the next launch. An answer without a plan (an
+    /// old server) changes nothing.
+    private func adoptPlan(from usage: UsageInfo) {
+        if let serverPlan = usage.plan {
+            plan = serverPlan
+            KeychainHelper.save(key: "com.metawhisp.proPlan", value: serverPlan)
+            isTrial = usage.trial
+        }
+        setPlan(active: true)
     }
 
     // MARK: - LIC-1 — server-verification timestamp (Keychain-persisted)
@@ -530,9 +596,41 @@ final class LicenseService: ObservableObject {
         let limit: Double
         let balance: Double
         let periodStart: String?
+        /// TASK-26 — the server's counts for the plan's period: seconds used of seconds allowed.
+        struct Count: Equatable {
+            let used: Double
+            let limit: Double
+        }
+        var plan: String? = nil
+        var trial: Bool = false
+        /// When the counts start again: the paid period's end.
+        var periodEnd: Date? = nil
+        var dictation: Count? = nil
+        var meetings: Count? = nil
+        /// Legacy Pro's minutes, dictation and meetings together.
+        var shared: Count? = nil
+        /// The share of the period's AI allowance spent, 0…1; nil without AI in the plan.
+        var aiShareUsed: Double? = nil
     }
 
     @Published var usage: UsageInfo?
+    /// TASK-26 — every plan written by a sign-in, a verification or a sign-out counts one: a usage answer asked for
+    /// before it is late (`take`).
+    private var entitlementChanges = 0
+    private var usageRequests = 0
+    private var takenRequest = 0
+
+    /// An answer to the license key under way: the key, the plan's writes then, and its place among the requests.
+    struct UsageRequest {
+        fileprivate let key: String
+        fileprivate let changes: Int
+        fileprivate let number: Int
+    }
+
+    func usageRequest(key: String) -> UsageRequest {
+        usageRequests += 1
+        return UsageRequest(key: key, changes: entitlementChanges, number: usageRequests)
+    }
 
     /// Pure + static so the response contract is unit-tested without network.
     nonisolated static func parseUsage(_ data: Data) -> UsageInfo? {
@@ -540,8 +638,21 @@ final class LicenseService: ObservableObject {
               let used = obj["used"] as? Double,
               let limit = obj["limit"] as? Double,
               let balance = obj["balance"] as? Double else { return nil }
-        return UsageInfo(used: used, limit: limit, balance: balance,
-                         periodStart: obj["period_start"] as? String)
+        var info = UsageInfo(used: used, limit: limit, balance: balance, periodStart: obj["period_start"] as? String)
+        let count: (String) -> UsageInfo.Count? = { name in
+            guard let c = obj[name] as? [String: Any], let u = c["used_s"] as? Double, let l = c["limit_s"] as? Double else { return nil }
+            return UsageInfo.Count(used: u, limit: l)
+        }
+        info.plan = obj["plan"] as? String
+        info.trial = obj["trial"] as? Bool ?? false
+        info.periodEnd = (obj["period_end_ms"] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) }
+        info.dictation = count("dictation")
+        info.meetings = count("meetings")
+        info.shared = count("shared")
+        if let ai = obj["ai"] as? [String: Any], let u = ai["used_micro_usd"] as? Double, let l = ai["limit_micro_usd"] as? Double, l > 0 {
+            info.aiShareUsed = u / l
+        }
+        return info
     }
 
     /// Refresh the meter. AUD-025 (Codex review) — the key rides in the
@@ -550,6 +661,8 @@ final class LicenseService: ObservableObject {
     func fetchUsage() async {
         guard let key = licenseKey, !key.isEmpty,
               let url = URL(string: "\(api)/api/usage") else { return }
+        usageAskedAt = Date()
+        let request = usageRequest(key: key)
         var req = URLRequest(url: url)
         req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         req.timeoutInterval = 10
@@ -557,12 +670,39 @@ final class LicenseService: ObservableObject {
             let (data, resp) = try await URLSession.shared.data(for: req)
             NSLog("[License] Usage meter HTTP %d — %d bytes", (resp as? HTTPURLResponse)?.statusCode ?? -1, data.count)
             guard (resp as? HTTPURLResponse)?.statusCode == 200 else { return }
-            if let parsed = Self.parseUsage(data) { usage = parsed }
+            if let parsed = Self.parseUsage(data) {
+                take(parsed, for: request)
+            }
             NSLog("[License] Usage meter: used=%.1f limit=%.1f balance=%.1f min", usage?.used ?? -1, usage?.limit ?? -1, usage?.balance ?? -1)
         } catch {
             // Meter is cosmetic — keep the last known value silently.
             NSLog("[License] ⚠️ Usage meter refresh failed — %@ (keeping last known value)", error.localizedDescription)
         }
+    }
+
+    /// An answer asked by this key that nothing overtook: no sign-in, verification or sign-out since, no later answer taken.
+    func isCurrent(_ request: UsageRequest) -> Bool {
+        licenseKey == request.key && request.changes == entitlementChanges && request.number > takenRequest
+    }
+
+    /// TASK-26 — an answer to the license key: one for another key (a sign-out, another account) is not taken at all;
+    /// the plan is taken from the latest asked answer that no sign-in, verification or sign-out overtook (Codex app
+    /// review and re-check): a write meanwhile, and an answer asked for later, win.
+    func take(_ answer: UsageInfo, for request: UsageRequest) {
+        guard licenseKey == request.key, request.number > takenRequest else { return }
+        takenRequest = request.number
+        usage = answer
+        if request.changes == entitlementChanges { adoptPlan(from: answer) }
+    }
+
+    /// When the counts were asked for, and whether they are to be asked for again while dictation runs in the cloud.
+    private var usageAskedAt: Date?
+    nonisolated static func usageIsStale(askedAt: Date?, now: Date) -> Bool {
+        askedAt.map { now.timeIntervalSince($0) > 30 * 60 } ?? true
+    }
+    func refreshUsageIfStale() async {
+        guard Self.usageIsStale(askedAt: usageAskedAt, now: Date()) else { return }
+        await fetchUsage()
     }
 
     /// ITER-054 — book a meeting's wall-clock minutes to the Pro quota ONCE.
@@ -619,10 +759,10 @@ final class LicenseService: ObservableObject {
         KeychainHelper.save(key: "com.metawhisp.proEmail", value: "")
         KeychainHelper.save(key: "com.metawhisp.licenseKey", value: "")
         KeychainHelper.save(key: "com.metawhisp.proPlan", value: "")
-        isPro = false
         email = nil
         licenseKey = nil
         plan = nil
+        applyPlan(active: false)
         billingInterval = nil
         renewalDate = nil
         cancelAtPeriodEnd = false

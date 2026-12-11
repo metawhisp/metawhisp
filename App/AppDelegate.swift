@@ -73,7 +73,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// ITER-075 step 0, US-0.3 — Accessibility and Screen Recording, watched
     /// for the life of the app.
     let permissionMonitor = PermissionMonitor(needsScreenRecording: {
-        AppSettings.shared.screenContextEnabled || AppSettings.shared.meetingRecordingEnabled
+        AppSettings.shared.screenContextOn || AppSettings.shared.meetingsOn
     })
     /// Set once screen context is configured and wired at launch. A Screen
     /// Recording grant before that is left to the launch start's own check.
@@ -219,7 +219,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             defaultExcluded: ScreenContextPolicy.assistantWindows
         )
         return ScreenAgentHealth.evaluate(
-            featureEnabled: settings.proactiveEnabled && settings.screenContextEnabled,
+            featureEnabled: settings.proactiveEnabled && settings.screenContextOn,
             paused: settings.screenAgentPaused,
             hasPermission: CGPreflightScreenCaptureAccess(),
             allowlistIsActiveAndEmpty: policy.whitelist?.isEmpty == true,
@@ -350,10 +350,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// True while the 5-sec countdown plashka is up. Prevents the fast tick
     /// loop from re-firing the gate while a countdown is already running.
     private var meetingCountdownInFlight = false
+    /// TASK-46 — the call apps' audio, heard every tick of the meeting loop, and
+    /// the call of the recording the app started: a move to another call ends
+    /// the recording (owner D1), and its end rules ask whether its call is on.
+    private var callWatch = RecordingCallWatch(audioSupported: CallMicHolders.supported)
     /// ITER-083 — the recording running now: how it started, its name, its
-    /// calendar occurrence (calendar starts only) and its start. Its
-    /// occurrence key is what the back-to-back check (ITER-028.2) and the
-    /// calendar-end check compare against. A stop hands a frozen copy to the
+    /// calendar occurrence (calendar starts and starts the screen matched to an
+    /// event, TASK-46 D4) and its start. Its occurrence key is what the
+    /// calendar-end check compares against. A stop hands a frozen copy to the
     /// save and clears this, so the next recording can never rename the one
     /// still being transcribed — the two fields this replaces were read at
     /// save time, after the next start had overwritten them.
@@ -715,7 +719,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         var lastUsesCloud = coordinator.usesCloud
         var lastSelectedModel = AppSettings.shared.selectedModel
         Publishers.Merge4(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification).map { _ in () },
-                          LicenseService.shared.$isPro.map { _ in () },
+                          LicenseService.shared.$hasCloudDictation.map { _ in () },
                           LicenseService.shared.$licenseKey.map { _ in () },
                           AppSettings.shared.objectWillChange.map { _ in () })
             // Pro and the keys publish before they change: read after.
@@ -820,6 +824,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     self.driveModelUpgrade()
                     return
                 }
+                if self.modelPreparer.downloadFinished() { return }
                 let modelId = AppSettings.shared.selectedModel
                 guard self.modelManager.isDownloaded(modelId),
                       let variant = self.modelManager.variantName(modelId),
@@ -1141,7 +1146,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             refreshSettings: { PermissionsService.shared.refresh() },
             screenContextShouldStart: { [weak self] in
                 guard let self else { return false }
-                return self.screenContextWired && AppSettings.shared.screenContextEnabled && !self.screenContext.isActive
+                return self.screenContextWired && AppSettings.shared.screenContextOn && !self.screenContext.isActive
             },
             startScreenContext: { [weak self] in
                 self?.screenContext.startMonitoring(interval: AppSettings.shared.screenContextInterval)
@@ -1185,6 +1190,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // #11) — fed once the models on disk are known, so it never reads an
         // unlisted model as a missing one.
         modelPreparer.feedStatusLine()
+        // TASK-26 — a speech model is fetched before the plan's cloud minutes run out; the counts are asked for now and
+        // with every re-check of the license.
+        LicenseService.shared.$usage
+            .compactMap { $0 }
+            .receive(on: RunLoop.main)
+            // The counts as they are by then: another account's are gone.
+            .sink { [weak self] _ in if let usage = LicenseService.shared.usage { self?.modelPreparer.prepareAheadOfLimit(usage) } }
+            .store(in: &cancellables)
+        Task { await LicenseService.shared.fetchUsage() }
 
         // 5. A1 — the launch keeps the engine the user chose: cloud is set only by
         // this Mac's first Pro activation (`ProCloudDefault`), never here.
@@ -1300,9 +1314,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         // ITER-083 — the silence stop asks the one end rule: a call the
         // detector still sees holds the recording, up to 15 quiet minutes.
+        // TASK-46 — a call still on is not ended by quiet; one that let go is,
+        // its page in front or not.
         meetingRecorder.endsOnQuiet = { [weak self] quietFor, window in
             MeetingEndPolicy.quietEnds(quietFor: quietFor, quietNeeded: window,
-                                       lastCallSeenAt: self?.screenContext.lastCallSeenAt, now: Date())
+                                       lastCallSeenAt: self?.screenContext.lastCallSeenAt, now: Date(),
+                                       call: self.map { $0.callWatch.callState(
+                                           generation: $0.meetingRecorder.recordingGeneration) } ?? .unknown)
         }
         // ITER-026 v2 — manual recordings get a non-blocking 2h reminder
         // instead of auto-stop. Card just informs; recording continues until
@@ -1327,7 +1345,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         screenAgentDelivery = ScreenAgentDeliveryService(container: historyService.modelContainer)
         screenAgentVision = ScreenAgentVisionClient(
             transport: ScreenAgentProVisionTransport(
-                licenseKey: { LicenseService.shared.licenseKey }),
+                licenseKey: { LicenseService.shared.aiKey }),
             cache: screenContext.frameCache)
         realtimeScreenReactor.configure(modelContainer: historyService.modelContainer)
         realtimeScreenReactor.meetingRecorder = meetingRecorder
@@ -1346,7 +1364,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 toProactive: { [weak self] c in self?.proactiveContextService.onNewContext(c) }
             )
         }
-        if AppSettings.shared.screenContextEnabled {
+        if AppSettings.shared.screenContextOn {
             // Degraded gating lives inside ScreenContextService.startMonitoring so it
             // covers every start path (launch / Settings toggle / didBecomeActive).
             let interval = AppSettings.shared.screenContextInterval
@@ -1476,7 +1494,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 // (never embed rows that retention is about to delete) and only
                 // while the user has screen capture enabled (Codex review —
                 // a disabled toggle must also stop cloud embedding of old rows).
-                if AppSettings.shared.screenContextEnabled, let self {
+                if AppSettings.shared.screenContextOn, let self {
                     self.embeddingService.backfillObservationEmbeddings(in: self.historyService.modelContainer)
                 }
             }
@@ -1741,17 +1759,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// Watch for intelligence feature toggles and react in realtime.
     private func observeIntelligenceSettings() {
         var lastVisualConsent = AppSettings.shared.screenAgentVisualConsent
-        var lastScreenContext = AppSettings.shared.screenContextEnabled
+        var screenSwitch = ScreenSwitch(inForce: AppSettings.shared.screenContextOn, choice: AppSettings.shared.screenContextEnabled)
         var lastAdvice = AppSettings.shared.adviceEnabled
-        var lastMeeting = AppSettings.shared.meetingRecordingEnabled
+        var meetingSwitch = ScreenSwitch(inForce: AppSettings.shared.meetingsOn, choice: AppSettings.shared.meetingRecordingEnabled)
         var lastMemories = AppSettings.shared.memoriesEnabled
-        var lastAgentOn = AppSettings.shared.browserAgentOn
+        var lastAgentOn = AgentService.shared.isOn
         var lastAgentBrowser = AppSettings.shared.agentBrowser
 
-        NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+        // TASK-26 — the plan and the user's own keys decide what is in force too; they publish before they change, so
+        // they are read after.
+        let planOrKey = Publishers.Merge4(LicenseService.shared.$plan.map { _ in () },
+                                          LicenseService.shared.$hasCloudDictation.map { _ in () },
+                                          LicenseService.shared.$isPro.map { _ in () },
+                                          AppSettings.shared.objectWillChange.map { _ in () })
+        NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification).map { _ in () }
+            .merge(with: planOrKey)
+            // The defaults are written on any thread; the plan is the main actor's.
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self else { return }
-                let newScreenContext = AppSettings.shared.screenContextEnabled
                 let newAdvice = AppSettings.shared.adviceEnabled
 
                 // ITER-069 — revoking visual consent empties the frame cache
@@ -1765,19 +1791,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     }
                 }
 
-                if newScreenContext != lastScreenContext {
-                    lastScreenContext = newScreenContext
+                switch screenSwitch.step(inForce: AppSettings.shared.screenContextOn, choice: AppSettings.shared.screenContextEnabled) {
+                case .start(let ask):
                     Task { @MainActor in
-                        if newScreenContext {
-                            // The user switched it on: this start may ask (step-1 review #1).
-                            self.screenContext.startMonitoring(interval: AppSettings.shared.screenContextInterval,
-                                                               ask: PermissionAsk())
-                            NSLog("[MetaWhisp] Screen context enabled")
-                        } else {
-                            self.screenContext.stopMonitoring()
-                            NSLog("[MetaWhisp] Screen context disabled")
-                        }
+                        // The user switched it on: this start may ask (step-1 review #1); a plan or a key never does.
+                        self.screenContext.startMonitoring(interval: AppSettings.shared.screenContextInterval,
+                                                           ask: ask ? PermissionAsk() : nil)
+                        NSLog("[MetaWhisp] Screen context enabled")
                     }
+                case .stop:
+                    Task { @MainActor in
+                        self.screenContext.stopMonitoring()
+                        NSLog("[MetaWhisp] Screen context disabled")
+                    }
+                case nil:
+                    break
                 }
 
                 if newAdvice != lastAdvice {
@@ -1787,17 +1815,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     NSLog("[MetaWhisp] AI advice toggle: %@ (periodic disabled — see spec://BACKLOG#B1)", newAdvice ? "ON" : "OFF")
                 }
 
-                let newMeeting = AppSettings.shared.meetingRecordingEnabled
-                if newMeeting != lastMeeting {
-                    lastMeeting = newMeeting
-                    if newMeeting {
+                // The user's own switch: a plan or a key that brings meetings back asks nothing.
+                let meetingStep = meetingSwitch.step(inForce: AppSettings.shared.meetingsOn, choice: AppSettings.shared.meetingRecordingEnabled)
+                // TASK-26 — a plan or a key that closes meetings stops the one being recorded.
+                if MeetingsClosedStop.stops(meetingStep, choice: AppSettings.shared.meetingRecordingEnabled,
+                                            recording: self.meetingRecorder.isRecording) {
+                    Task { @MainActor in self.stopForClosedMeetings() }
+                }
+                if meetingStep == .start(ask: true) {
                         Task { @MainActor in
                             // Warm up the permission dialog so user isn't surprised when they click Record
                             // — the user switched meetings on (step-1 review #1).
                             _ = await PermissionsService.shared.requestScreenRecording(PermissionAsk())
                             NSLog("[MetaWhisp] Meeting recording enabled (permission pre-requested)")
                         }
-                    }
                 }
 
                 // Memory extraction toggle is now stateless — MemoryExtractor.triggerOnTranscription
@@ -1808,9 +1839,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     NSLog("[MetaWhisp] Memory extraction %@", newMemories ? "enabled" : "disabled")
                 }
 
-                // ITER-076 stage 8b — Settings → Agent: turned off, every errand stops at once (8.4); the other
-                // browser serves the next errand (8.3). The errand service decides what each means.
-                let newAgentOn = AppSettings.shared.browserAgentOn
+                // ITER-076 stage 8b — Settings → Agent: turned off, or the plan ended (TASK-34), every errand stops at
+                // once (8.4); the other browser serves the next errand (8.3). The errand service decides what each means.
+                let newAgentOn = AgentService.shared.isOn
                 if newAgentOn != lastAgentOn {
                     lastAgentOn = newAgentOn
                     if !newAgentOn { Task { @MainActor in AgentService.shared.turnedOff() } }
@@ -1844,7 +1875,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// - `callsAutoStartEnabled` — also auto-start recording after 5 s
     private func handleCallContext(_ callName: String?) {
         // Master gate: feature off → ignore.
-        guard AppSettings.shared.meetingRecordingEnabled,
+        guard AppSettings.shared.meetingsOn,
               AppSettings.shared.autoDetectCalls
         else { return }
 
@@ -1984,6 +2015,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // ITER-026 v2 — `manualMode: true` because this path is the user's
         // explicit RECORD action (menu bar / hotkey). No silence/maxDuration
         // auto-stops; just a 2h heartbeat card.
+        // TASK-26 — the $5 plan has no meetings, unless the user has a key of their own that works for them.
+        guard ScreenAndCalls.callsAreOpen else {
+            meetingRecorder.lastError = ScreenAndCalls.meetingsClosed
+            return
+        }
         let sessionStart = Date()
         guard meetingRecorder.start(manualMode: true, ask: PermissionAsk()) else { return }
         NSLog("[MetaWhisp] ▶️ Meeting recording start requested (manual mode)")
@@ -2177,7 +2213,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     /// Stops the active meeting recording. The `reason` is logged so
-    /// post-mortems can tell apart user-tap, back-to-back, silence guard,
+    /// post-mortems can tell apart user-tap, call change, silence guard,
     /// 2h heartbeat, etc. without guessing from log neighbours
     /// (ITER-028.1, 2026-05-06 — every previous "why did the recording
     /// stop after 86s" question required cross-grepping).
@@ -2214,6 +2250,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
+    /// TASK-26 (owner 2026-12-03) — meetings stopped being in force under a recording (`MeetingsClosedStop`). Asked
+    /// again here, on the main actor: they may have come back since the change was seen.
+    private func stopForClosedMeetings() {
+        guard !AppSettings.shared.meetingsOn, meetingRecorder.isRecording else { return }
+        stopMeetingRecording(reason: MeetingsClosedStop.reason)
+    }
+
     private func stopMeetingRecording(reason: String) {
         NSLog("[MetaWhisp] ▶️ stopMeetingRecording reason=%@", reason)
         // ITER-083 — this recording's own snapshot, frozen before anything is
@@ -2221,7 +2264,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // ITER-083 — what this stop was decides what may start next, and
         // whether the meeting waits for a continuation before it is processed.
         let outcome = StopOutcome.of(stopReason: reason)
-        let recording = currentRecording?.stopped(at: Date(), outcome: outcome)
+        // TASK-46 46.6 — with the call it held, read while the recorder still has this recording's generation.
+        let recording = currentRecording?.stopped(at: Date(), outcome: outcome,
+                                                  call: callWatch.meetingCall(generation: meetingRecorder.recordingGeneration))
         // A hand on the stop button ends this calendar event's auto-start for
         // good. Without it the retry restarted a meeting the owner had just
         // stopped, three times in four minutes while they were not on a call
@@ -2232,8 +2277,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // …and the call's window in front does not start it again either: the
         // owner's Meet, stopped by hand at 19:22:52, 19:30:40 and 19:32:43 on
         // 2026-10-20, started itself 2.5 min, 26 s and 13 s later.
+        // TASK-46 — the stop is about this recording's call (owner D3: an event
+        // waits for its own call). Held while the person stays in it, it starts
+        // nothing again; held or not decides whether the event running now is
+        // refused as well.
         if outcome == .refusal {
-            MeetingAutoStartGate.shared.stoppedByHand()
+            let callKnown = callWatch.stoppedByHand(generation: meetingRecorder.recordingGeneration, at: Date())
+            MeetingAutoStartGate.shared.stoppedByHand(callKnown: callKnown)
         }
         // The app's own end: the window left in front (a tab open after the
         // call) must not record itself again 14 s later (2026-11-04 13:16).
@@ -2278,6 +2328,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // straight to transcribing and never reads idle in between.
         leaseTracker.meetingTranscriptionStarted()
         let capture = meetingRecorder.stop()
+        if reason == MeetingsClosedStop.reason {
+            meetingRecorder.keepFinalizationNote(ScreenAndCalls.meetingsClosed, for: capture.generation)
+        }
         let micSamples = capture.mic
         let sysSamples = capture.system
         NSLog("[MetaWhisp] Meeting stopped: mic=%d samples, system=%d samples",
@@ -2375,15 +2428,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             // engine being got ready is shared by the whole meeting.
             let engines = coordinator.engineSource(waitingAtMost: coordinator.engineWaitLimit)
             guard let engine = await engines() else {
-                let mode = coordinator.usesCloud ? "Cloud" : "On-device"
+                let mode = coordinator.meetingUsesCloud ? "Cloud" : "On-device"
                 // The buffers are locals here and this `return` used to be the
                 // end of them (audit, P1). Keep the audio, and say where.
                 let saved = self.rescueMeetingAudio(mic: micSamples, system: sysSamples,
                                                     reason: "meeting transcribe: engine not ready")
-                let where_ = saved.mic ?? saved.system
-                coordinator.lastError = where_ == nil
-                    ? "\(mode) transcription not ready — open Settings and select a model"
-                    : "\(mode) transcription not ready — the meeting audio is saved in \(where_!.deletingLastPathComponent().path)"
+                coordinator.lastError = TranscriptionCoordinator.meetingNotTranscribed(
+                    cloudDictationOnly: coordinator.usesCloud && !coordinator.meetingUsesCloud,
+                    meetingUsesCloud: coordinator.meetingUsesCloud, savedAt: saved.mic ?? saved.system)
                 NSLog("[MetaWhisp] ❌ Meeting transcribe: engine not ready (%@)", mode)
                 return
             }
@@ -2400,7 +2452,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             if let live = liveResult {
                 NSLog("[MetaWhisp] Meeting: the live hints heard %d lines; saving via dual-stream for Me/Them labels", live.partialCount)
             }
-            let dual = await Self.transcribeMeetingDualStream(mic: micSamples, system: sysSamples, engine: engines)
+            let refusal = MeetingRefusal()
+            let dual = await Self.transcribeMeetingDualStream(mic: micSamples, system: sysSamples, engine: engines,
+                                                              meeting: capture.meeting, refused: { refusal.words = $0 },
+                                                              saveRecovery: { chunk in
+                let kept = TranscriptionCoordinator.saveSamplesAsWav(chunk)
+                if kept == nil { refusal.keptAll = false }
+                return kept
+            })
 
             let elapsed = CFAbsoluteTimeGetCurrent() - startTime
             let duration = Double(max(micSamples.count, sysSamples.count)) / 16000.0
@@ -2421,7 +2480,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     systemSamples: sysSamples.count,
                     micPeakWasZero: capture.micChannelWasSilent
                 )
-                meetingRecorder.reportFinalization(error: reason.userMessage, for: capture.generation)
+                // TASK-26 — refused by the plan: its words, not the count of segments.
+                meetingRecorder.reportFinalization(
+                    error: refusal.words.map { Self.meetingRefusedLine($0, keptAll: refusal.keptAll) } ?? reason.userMessage,
+                    for: capture.generation)
                 NSLog("[MetaWhisp] ❌ Meeting empty — %@ (mic=%d samples, system=%d samples, failedChunks=%d)",
                       "\(reason)", micSamples.count, sysSamples.count, dual.failedChunks)
                 return
@@ -2444,7 +2506,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             let fullText = DualStreamMerger.markIncomplete(dual.text, failedChunks: dual.failedChunks)
             if dual.failedChunks > 0 {
                 meetingRecorder.reportFinalization(
-                    error: "⚠️ \(dual.failedChunks) segment(s) couldn't be transcribed — saved transcript is incomplete",
+                    error: refusal.words.map { Self.meetingRefusedLine($0, keptAll: refusal.keptAll) }
+                        ?? "⚠️ \(dual.failedChunks) segment(s) couldn't be transcribed — saved transcript is incomplete",
                     for: capture.generation)
                 NSLog("[MetaWhisp] ⚠️ Meeting saved with %d failed chunk(s) — marked incomplete", dual.failedChunks)
             }
@@ -2494,6 +2557,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         mic: [Float],
         system: [Float],
         engine: @escaping @MainActor () async -> (any TranscriptionEngine)?,
+        meeting: UUID? = nil,
+        refused: @escaping @MainActor (String) -> Void = { _ in },
         saveRecovery: @escaping @MainActor ([Float]) -> URL? = { TranscriptionCoordinator.saveSamplesAsWav($0) }
     ) async -> (text: String, failedChunks: Int, booking: MeetingBooking) {
         // ITER-054 — bill the meeting ONCE by its real LENGTH, not by summing
@@ -2503,9 +2568,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // bills "1h meeting = 60 min", independent of who talked or how much (a
         // listening-only call bills the full hour too).
         let micResult = await transcribeStreamChunked(samples: mic, engine: engine, speaker: .me, countUsage: false,
-                                                      saveRecovery: saveRecovery)
+                                                      meeting: meeting, refused: refused, saveRecovery: saveRecovery)
         let sysResult = await transcribeStreamChunked(samples: system, engine: engine, speaker: .them, countUsage: false,
-                                                      saveRecovery: saveRecovery)
+                                                      meeting: meeting, refused: refused, saveRecovery: saveRecovery)
         let merged = DualStreamMerger.mergeStreams(mic: micResult.segments, system: sysResult.segments)
         // ITER-060: cross-segment cleanup — echo duplicates (speakers → mic
         // bleed re-transcribed as «Me:»), consecutive-identical decoder loops,
@@ -2541,16 +2606,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// two constants can no longer drift apart unnoticed.
     static let meetingTargetChunkSec = 150
 
+    /// TASK-26 — what the plan refused of a meeting, as its chunks ran: the server's words, and whether every chunk's
+    /// audio was kept.
+    @MainActor private final class MeetingRefusal {
+        var words: String?
+        var keptAll = true
+    }
+
+    /// A meeting the plan refused, or refused a part of: why, and that its audio is kept — said only when it all is.
+    static func meetingRefusedLine(_ words: String, keptAll: Bool) -> String {
+        keptAll ? "\(words) The recording is kept in the Recovery folder." : words
+    }
+
     static func transcribeStreamChunked(
         samples: [Float],
         engine: @escaping @MainActor () async -> (any TranscriptionEngine)?,
         speaker: Speaker,
         countUsage: Bool,
+        meeting: UUID? = nil,
+        refused: @escaping @MainActor (String) -> Void = { _ in },
         saveRecovery: @escaping @MainActor ([Float]) -> URL? = { TranscriptionCoordinator.saveSamplesAsWav($0) }
     ) async -> (segments: [StreamSegment], failedChunks: Int, booking: MeetingBooking) {
         guard !samples.isEmpty else { return ([], 0, MeetingBooking()) }
-        let chunks = AppDelegate.splitOnSilenceBoundaries(
-            samples: samples, targetChunkSec: Self.meetingTargetChunkSec, searchWindowSec: 15)
+        // TASK-54 — an answer without phrase times (gpt-transcribe on the user's own OpenAI key) is one line per chunk,
+        // so there each chunk is a turn: the channel is cut at its long silences instead of near every 150 s. Without
+        // an engine yet, today's chunks (each chunk asks again and fails as before).
+        let timed = await engine()?.answersWithPhraseTimes(countUsage: countUsage) ?? true
+        let turnByTurn = !timed
+        let pieces = turnByTurn
+            ? AppDelegate.splitAtLongSilences(samples: samples, maxChunkSec: Self.meetingTargetChunkSec)
+            : AppDelegate.splitOnSilenceBoundaries(samples: samples, targetChunkSec: Self.meetingTargetChunkSec,
+                                                   searchWindowSec: 15)
+        let chunks = MeetingSpan.cutAtParts(pieces)
         let label = speaker == .me ? "Me" : "Them"
 
         var segments: [StreamSegment] = []
@@ -2564,6 +2651,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         for (i, rawChunk) in chunks.enumerated() {
             let chunkStartSec = Double(offsetSamples) / 16000.0
             let chunkEndSec = Double(offsetSamples + rawChunk.count) / 16000.0
+            // TASK-26 — the chunk's place in its meeting: the proxy counts the meeting by its length once.
+            let span = MeetingSpan.of(meeting: meeting, from: offsetSamples, to: offsetSamples + rawChunk.count)
             offsetSamples += rawChunk.count
 
             // VAD trim — strip leading/trailing silence so Whisper has less
@@ -2592,7 +2681,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             NSLog("[MetaWhisp] Meeting %@ chunk %d/%d: %d→%d samples after trim+cut, RMS=%.4f",
                   label, i + 1, chunks.count, rawChunk.count, decodeSamples.count, rms)
 
-            if decodeSamples.count < 8000 || rms < 0.0005 {
+            // TASK-54 — turn by turn a short reply ("Yes", 0.44 s, transcribed live) is a chunk of its own: under half a
+            // second it still goes, or it would vanish; one 100 ms frame is the trim's own grain.
+            let shortest = turnByTurn ? MeetingAudioSilenceCutter.frameSamples : 8000
+            if decodeSamples.count < shortest || rms < 0.0005 {
                 NSLog("[MetaWhisp] ⏭️  %@ chunk %d too quiet/short — skip", label, i + 1)
                 continue
             }
@@ -2632,14 +2724,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                             // now. None in time: the attempt fails, and a chunk
                             // whose attempts all fail is kept below.
                             guard let engine = await engine() else { throw TranscriptionError.modelNotLoaded }
-                            return try await engine.transcribe(
-                                audioSamples: decodeSamples, language: lang,
-                                promptWords: TranscriptionLanguageResolver.enginePromptWords(language: lang),
-                                countUsage: MeetingChunkRetryPolicy.shouldMeter(
-                                    attempt: attempt, callerWantsMetering: countUsage))
+                            return try await MeetingSpan.$current.withValue(span) {
+                                try await engine.transcribe(
+                                    audioSamples: decodeSamples, language: lang,
+                                    promptWords: TranscriptionLanguageResolver.enginePromptWords(language: lang),
+                                    countUsage: MeetingChunkRetryPolicy.shouldMeter(
+                                        attempt: attempt, callerWantsMetering: countUsage))
+                            }
                         } catch {
                             NSLog("[MetaWhisp] ❌ Meeting %@ chunk %d transcribe attempt %d/2 failed: %@",
                                   label, i + 1, attempt, error.localizedDescription)
+                            // TASK-26 — the plan's refusal is the same answer asked again.
+                            if case TranscriptionError.planRefused = error { throw error }
                             if attempt >= 2 { throw error }
                             try? await Task.sleep(for: .milliseconds(800))
                         }
@@ -2762,6 +2858,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             } catch {
                 // AUD-002 — both retries failed; record the loss so it isn't hidden.
                 failedChunks += 1
+                if case TranscriptionError.planRefused(let words) = error { refused(words) }
                 // No engine transcribed it: part of the meeting, booked as none.
                 booking.add(seconds: Double(rawChunk.count) / 16000.0, viaProProxy: false)
                 // ITER-073.3 — and keep the audio. Dictation has written a
@@ -2832,6 +2929,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             cursor = bestIdx
         }
         return out
+    }
+
+    /// TASK-54 — a channel cut into turns, for an engine whose answer carries no phrase times: in the middle of every
+    /// silence longer than 2 s (`MeetingAudioSilenceCutter`'s own definition) that has sound on both sides; a turn
+    /// longer than `maxChunkSec` split as `splitOnSilenceBoundaries` splits a channel. Every sample stays, in order.
+    static func splitAtLongSilences(samples: [Float], maxChunkSec: Int) -> [[Float]] {
+        let frame = MeetingAudioSilenceCutter.frameSamples
+        let cuts = MeetingAudioSilenceCutter.longSilentRuns(samples: samples)
+            .filter { $0.lowerBound > 0 && $0.upperBound + frame <= samples.count }
+            .map { ($0.lowerBound + $0.upperBound) / 2 }
+        var pieces: [[Float]] = []
+        var from = 0
+        for end in cuts + [samples.count] where end > from {
+            pieces += splitOnSilenceBoundaries(samples: Array(samples[from..<end]), targetChunkSec: maxChunkSec,
+                                               searchWindowSec: 15)
+            from = end
+        }
+        return pieces
     }
 
     /// Strip leading/trailing silence from a chunk. Defines silence as
@@ -3256,36 +3371,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 try? await Task.sleep(for: .seconds(1))
                 guard let self, !Task.isCancelled else { return }
 
+                // TASK-37 — what this look is for: the auto-start gate, and the "a call started" card while the
+                // screen monitor, the card's other source, is not running. Same check whether we're recording
+                // or not; with meetings or Auto-detect calls off nothing is looked at.
+                let watch = CallWatch.plan(
+                    meetingsOn: AppSettings.shared.meetingsOn,
+                    autoDetect: AppSettings.shared.autoDetectCalls,
+                    autoStart: AppSettings.shared.callsAutoStartEnabled,
+                    screenMonitorRuns: self.screenContext.isActive)
+                if !watch.asksGate { MeetingAutoStartGate.shared.reset() }
+                guard watch.looks else { continue }
+                // TASK-46 — the call apps' audio, whatever is in front and through
+                // a countdown: a call left is told by its app letting go, not by
+                // its window.
+                self.callWatch.hear(CallMicHolders.read(), at: Date())
+
                 // Skip while a countdown is in flight — gate is mid-decision.
                 if self.meetingCountdownInFlight {
                     continue
                 }
 
-                // Master gate: feature toggles. Same check whether we're
-                // recording or not — if user disabled meetings entirely
-                // we don't even evaluate the gate.
-                guard AppSettings.shared.meetingRecordingEnabled,
-                      AppSettings.shared.autoDetectCalls,
-                      AppSettings.shared.callsAutoStartEnabled
-                else {
-                    MeetingAutoStartGate.shared.reset()
-                    continue
-                }
-
                 // Sample frontmost window state — needed for both gate
-                // evaluation and back-to-back detection.
+                // evaluation and following the recording's call.
                 guard let frontApp = NSWorkspace.shared.frontmostApplication else {
                     MeetingAutoStartGate.shared.reset()
                     continue
                 }
                 let bundleID = frontApp.bundleIdentifier ?? ""
                 let appName = frontApp.localizedName ?? ""
+                // The card's look keeps the Screen Context list, as the screen monitor's does: an app the list
+                // excludes is not read for the card. Auto-start's look does not ask the list, as before.
+                let list = self.screenContext.currentPolicy()
+                let excluded = !ScreenContextPolicy.isCaptureAllowed(
+                    appName: appName, bundleID: bundleID, blacklist: list.blacklist, whitelist: list.whitelist)
+                guard watch.reads(excludedApp: excluded) else { continue }
                 let title = self.frontmostWindowTitle(pid: frontApp.processIdentifier) ?? ""
                 // TASK-28 — the front tab's address names a call that a browser's title hides.
                 let page = await BrowserTabAddress.read(pid: frontApp.processIdentifier, bundleID: bundleID)
                 let callName = SystemAudioCaptureService.detectCallContext(
                     bundleID: bundleID, appName: appName, windowTitle: title, pageURL: page.url
                 )
+                // What the card was told is the detector's one record, the screen monitor's too: whichever of the
+                // two looks next tells a change, so a call announced by one is ended by the other (Codex, P2).
+                // A page that could not be read is not "the call ended": nothing changes this time.
+                if watch.tellsCard(excludedApp: excluded),
+                   callName != nil || page != .unknown,
+                   self.screenContext.noteCallDetection(callName) {
+                    NSLog("[CallDetect] front window: call-context change: %@ (app=%@), the screen monitor is not running",
+                          callName ?? "nil", appName)
+                    self.handleCallContext(callName)
+                }
+                guard watch.asksGate else { continue }
+                // TASK-46 — the call in front as a recording's call is told: its
+                // room, in the call app that plays it. A page that could not be read
+                // tells nothing. A browser's call page with no room (Teams on the
+                // web) is told as such: no room decides for it, but the hold on a
+                // call stopped by hand counts it as another call in front.
+                let frontRoom = CallIdentity.room(bundleID: bundleID, pageURL: page.url, windowTitle: title)
+                let frontCallApp = CallMicHolders.appKey(bundleID)
+                let front: CallChangeTracker.Front = page == .unknown ? .unknown
+                    : frontRoom.map { .room($0, app: frontCallApp ?? bundleID.lowercased()) }
+                    ?? (callName != nil && BrowserIdentity.isBrowser(bundleID)
+                        ? .callWithoutRoom(app: frontCallApp ?? bundleID.lowercased()) : .noRoom)
 
                 // Calendar STRONG signal: any non-allday event that has just
                 // started (within last 65s, not yet ended). Lets the gate
@@ -3316,6 +3463,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     return found
                 }
 
+                // TASK-46 — a call stopped by hand is followed while nothing records:
+                // a move to another call ends its hold, as during a recording.
+                if !self.meetingRecorder.isRecording { self.callWatch.followHeld(front: front, at: Date()) }
+
+                // TASK-46 (owner D3) — the running event's retry needs the person in
+                // its own call: its room when it has one (a call app's own call for a
+                // link it hosts), joined (its call plays), not the tab of the
+                // recording that just ended, nor the call stopped by hand while the
+                // person stays in it.
+                let eventCallInFront = runningOccurrence.map {
+                    CalendarAutoStartRetry.inEventsCall(callInFront: callName != nil,
+                                                        frontCall: self.callWatch.frontCall(room: frontRoom,
+                                                                                            app: frontCallApp),
+                                                        eventRooms: $0.callRooms, endedCall: self.callWatch.lastCall,
+                                                        endedCallHeld: self.callWatch.lastCallHeld,
+                                                        joined: self.callWatch.joined(frontCallApp))
+                }
+
                 let decision = MeetingAutoStartGate.shared.evaluate(
                     callName: callName,
                     callApp: callName == nil ? nil : bundleID,
@@ -3324,39 +3489,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     isRecording: self.meetingRecorder.isRecording || self.meetingRecorder.isStarting,
                     practiceHoldsCapture: self.captureArbiter.refusal != nil,
                     // TASK-28 — a page that could not be read is not "no call in front".
-                    callObserved: callName != nil || page != .unknown
+                    callObserved: callName != nil || page != .unknown,
+                    eventCallInFront: eventCallInFront
                 )
 
-                // ITER-028.2 (2026-05-06) — back-to-back transition detection
-                // via stable calendar `EKEvent.eventIdentifier`. Replaces the
-                // 2026-05-04 window-title heuristic that misfired daily.
-                // While a recording is active, ask the pure-function decider
-                // whether the latest gate state means the user transitioned
-                // to a new calendar event. Manual recordings short-circuit
-                // inside `BackToBackTransition.decide`.
+                // TASK-46 — a recording runs until its call ends; the calendar moves
+                // nothing (owner D1, 2026-12-08). The person moving to another call
+                // ends this recording and starts that call's. A recording started by
+                // hand has no call watched: the person ends it.
                 if self.meetingRecorder.isRecording {
-                    let bbDecision = BackToBackTransition.decide(
-                        currentRecordingEventID: self.currentRecording?.occurrenceKey,
-                        gateDecision: decision,
-                        isManualMode: self.meetingRecorder.isManualMode
-                    )
-                    if case let .stopAndRestart(newEventID, newName) = bbDecision {
-                        NSLog("[CallDetect] back-to-back via eventID: newID=%@ (title %d chars) != recordedID=%@ → stop A, immediately fire B countdown",
-                              newEventID, newName.count,
-                              self.currentRecording?.occurrenceKey ?? "(nil)")
-                        self.stopMeetingRecording(reason: "back-to-back-eventID:\(newEventID)")
-                        // CC-14 fix: gate already consumed its single
-                        // `.calendarReady(B)` emission this tick, and won't
-                        // re-emit B on subsequent ticks
-                        // (`MeetingAutoStartGate.lastCalendarEventID` blocks
-                        // it). So we MUST fire B's countdown right here, in
-                        // the same tick, or B is silently lost. We have
-                        // newEventID and newName from the same gate output.
-                        await self.runCountdownAndStartRecording(name: newName, source: "calendar",
-                                                                 occurrence: occurrence(newEventID))
+                    if let call = self.callWatch.observe(front: front,
+                                                         generation: self.meetingRecorder.recordingGeneration,
+                                                         at: Date()) {
+                        await self.moveRecording(to: call, frontCallName: callName, frontApp: frontCallApp,
+                                                 windowTitle: title)
                     }
-                    // No transition (or A→B already kicked off) — either way
-                    // do NOT fall through to the countdown switch below.
                     continue
                 }
                 if self.meetingRecorder.isStarting {
@@ -3368,8 +3515,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 case .idle, .tracking:
                     continue
                 case let .fallbackReady(name):
-                    NSLog("[CallDetect] gate fallback ready for %@ — running countdown", name)
-                    await self.runCountdownAndStartRecording(name: name, source: "fallback", occurrence: nil)
+                    // TASK-46 (owner D4) — named by the meeting the screen matches: its
+                    // room's link, the title its window shows, else the meeting running
+                    // now; an early join is named from the start.
+                    let occurrence = CallMeetingMatch.pick(
+                        room: frontRoom, windowTitle: title,
+                        candidates: self.calendarReader.occurrencesForCall()
+                            .filter { !MeetingAutoStartGate.shared.isDeclined(eventID: $0.key) },
+                        now: Date(), excluding: nil)
+                    NSLog("[CallDetect] gate fallback ready for %@ (meeting matched: %@) — running countdown",
+                          name, occurrence?.key ?? "none")
+                    await self.runCountdownAndStartRecording(name: occurrence?.title ?? name, source: "fallback",
+                                                             occurrence: occurrence)
                 case let .calendarReady(name, eventID):
                     NSLog("[CallDetect] gate calendar ready for %@ (eventID=%@) — running countdown", name, eventID)
                     await self.runCountdownAndStartRecording(name: name, source: "calendar",
@@ -3377,6 +3534,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 }
             }
         }
+    }
+
+    /// TASK-46 — the person moved from the recording's call to another
+    /// (`RecordingCallWatch`). The recording of the call left ends as a
+    /// transition (`StopOutcome.transition`), and the new call starts as its own
+    /// recording — only as a call in front would (held, spent and turned-off
+    /// calls start nothing, review S2 #12) — named by the meeting the screen
+    /// matches (owner D4) and watched as that call from its first second.
+    private func moveRecording(to call: (id: String, app: String), frontCallName: String?, frontApp: String?,
+                               windowTitle: String) async {
+        let gate = MeetingAutoStartGate.shared
+        let name = RecordingCallWatch.name(of: call, frontCallName: frontCallName, frontApp: frontApp)
+        let mayStart = gate.mayStartChangedCall(name, inFront: frontApp == call.app)
+        let left = currentRecording?.occurrenceKey
+        NSLog("[CallDetect] the call moved (to a %@ call in %@) — the recording ends; the new call %@",
+              RecordingCallWatch.room(of: call) == nil ? "call app's" : "room's", call.app,
+              mayStart ? "starts" : "is held or spent, nothing starts")
+        stopMeetingRecording(reason: "call-changed:\(call.app)")
+        guard mayStart else { return }
+        let occurrence = CallMeetingMatch.pick(
+            room: RecordingCallWatch.room(of: call), windowTitle: frontApp == call.app ? windowTitle : nil,
+            candidates: calendarReader.occurrencesForCall().filter { !gate.isDeclined(eventID: $0.key) },
+            now: Date(), excluding: left)
+        await runCountdownAndStartRecording(name: occurrence?.title ?? name ?? "Call", source: "call-change",
+                                            occurrence: occurrence, seed: call)
     }
 
     /// Window-title for the given pid via Accessibility API. Mirror of the
@@ -3400,7 +3582,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// seconds into the recording, sample `audioLevel` — if silent, stop and
     /// don't persist (AFK / room actually empty). Otherwise normal flow.
     private func runCountdownAndStartRecording(name: String, source: String,
-                                               occurrence: CalendarOccurrence?) async {
+                                               occurrence: CalendarOccurrence?,
+                                               seed: (id: String, app: String)? = nil) async {
         // One source for the event: the id the recording is tagged with is the
         // occurrence's, so the end check can never disagree with it.
         let calendarEventID = occurrence?.key
@@ -3418,6 +3601,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         MWNotificationStack.shared.push(countdownNote)
         for _ in 0..<5 {
             try? await Task.sleep(for: .seconds(1))
+            // TASK-26 — the plan or the last own key may go meanwhile: nothing starts, and it is no refusal of the user's.
+            guard AppSettings.shared.meetingsOn else {
+                MWNotificationStack.shared.dismiss(id: cancelToken)
+                if let calendarEventID { MeetingAutoStartGate.shared.refund(eventID: calendarEventID) }
+                return
+            }
             // If user dismissed by clicking ×, the card is no longer in the stack.
             let stillVisible = MWNotificationStack.shared.items.contains { $0.id == cancelToken }
             guard stillVisible else {
@@ -3431,6 +3620,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         MWNotificationStack.shared.dismiss(id: cancelToken)
 
+        guard AppSettings.shared.meetingsOn else { return }
         // Re-check: user may have manually started/stopped during countdown.
         guard !meetingRecorder.isRecording, !meetingRecorder.isStarting, !recorder.isRecording else {
             NSLog("[CallDetect] %@ countdown end — but already recording, skip auto-start", name)
@@ -3455,10 +3645,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             return
         }
         NSLog("[CallDetect] ▶️ %@ auto-start (%@, eventID=%@)", name, source, calendarEventID ?? "(nil)")
+        // TASK-46 — this recording's call is watched from now: the call it was
+        // moved to, else the first call seen.
+        callWatch.began(generation: meetingRecorder.recordingGeneration, seed: seed, at: sessionStart)
         didAutoStartRecording = true
         // ITER-083 — what this recording is, fixed now. A calendar start has
-        // its occurrence (the back-to-back detector compares its key, ITER-028.2);
-        // a fallback start has only the call's name.
+        // its occurrence, and so has a start the screen matched to a meeting
+        // (TASK-46 D4); any other start has only the call's name.
         currentRecording = occurrence.map { RecordingContext.calendar($0, startedAt: sessionStart) }
             ?? RecordingContext.fallback(callName: name, startedAt: sessionStart)
         calendarEndNotifyAttempts = 0
@@ -3498,6 +3691,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let sniffGeneration = meetingRecorder.recordingGeneration
         guard !meetingRecorder.isManualMode else { return }
         meetingRecorder.markSniffStart()
+        // TASK-46 — the minute runs as a task of its own: the loop that started
+        // this recording goes back to watching its call at once, so a move to
+        // another call in that minute is seen (review S2-R2 #9).
+        Task { @MainActor [weak self] in
+            await self?.sniffFirstMinute(name: name, generation: sniffGeneration)
+        }
+    }
+
+    /// The first minute's audio sniff of a recording the app started (see
+    /// above): discards the recording when the whole minute was dead quiet.
+    private func sniffFirstMinute(name: String, generation sniffGeneration: Int) async {
         var sniffHeardAudio = false
         for _ in 0 ..< 12 {
             try? await Task.sleep(for: .seconds(5))
@@ -3594,7 +3798,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 recentAudioActive: recentAudioActive,
                 lastCallSeenAt: lastCallSeenAt,
                 overrunCardShown: self.calendarEndOverrunCardShown,
-                quietForSeconds: self.meetingRecorder.quietFor
+                quietForSeconds: self.meetingRecorder.quietFor,
+                // TASK-46 (owner D1) — a call still on is never stopped here.
+                recordingCall: self.callWatch.callState(generation: self.meetingRecorder.recordingGeneration)
             )
             NSLog("[CalendarEndStop] fire eventID=%@ rms=%.4f recentAudio=%@ callSeen=%@ attempts=%d cardShown=%@ decision=%@",
                   eventID, rms,
@@ -3823,7 +4029,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 // wherever the user currently is, and tapping it opens the app.
                 let lic = LicenseService.shared
                 if let banner = SignInBannerDecision.resolve(
-                    isPro: lic.isPro, lastError: lic.lastError, email: lic.email, unsavedStatus: lic.unsavedSignIn
+                    isPro: lic.isPro, hasCloudDictation: lic.hasCloudDictation, lastError: lic.lastError, email: lic.email,
+                    unsavedStatus: lic.unsavedSignIn
                 ) {
                     NotificationService.shared.postSignInResult(title: banner.title, body: banner.body)
                 }
