@@ -65,7 +65,9 @@ final class HistoryService: ObservableObject {
 
     /// Save a transcription result to history. Returns the item for further modification.
     @discardableResult
-    func save(_ result: TranscriptionResult) -> HistoryItem? {
+    /// `fill` sets the record's other fields before the one save, so they are stored with it (TASK-74 step 1): set after
+    /// the save, they reached the store only with a later save of the context.
+    func save(_ result: TranscriptionResult, _ fill: (HistoryItem) -> Void = { _ in }) -> HistoryItem? {
         // ITER-049 A2 — in a degraded (temporary in-memory) session don't fake a
         // persistent save; the dictation paste already happened, history just
         // can't be kept until the store is recovered.
@@ -75,6 +77,7 @@ final class HistoryService: ObservableObject {
         }
         let context = modelContainer.mainContext
         let item = HistoryItem(result: result)
+        fill(item)
         context.insert(item)
         do {
             try context.save()

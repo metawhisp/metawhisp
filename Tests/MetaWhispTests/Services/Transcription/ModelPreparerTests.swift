@@ -162,6 +162,7 @@ final class ModelPreparerTests: XCTestCase {
         XCTAssertTrue(app.contains { $0.contains("if self.modelPreparer.downloadFinished() { return }") })
         let cloud = try OnboardingWindowTests.codeLines(of: "Services/Transcription/CloudWhisperEngine.swift")
         XCTAssertTrue(cloud.contains { $0.contains("LicenseService.shared.refreshUsageIfStale()") })
+        XCTAssertTrue(cloud.contains { $0.contains("if countUsage { system.refreshUsage() }") }, "a metered dictation asks")
         let license = try OnboardingWindowTests.codeLines(of: "Services/License/LicenseService.swift")
         let tick = try XCTUnwrap(license.firstIndex { $0.contains("12h re-verify tick") })
         XCTAssertTrue(license[tick...(tick + 8)].contains { $0.contains("await s.fetchUsage()") })

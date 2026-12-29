@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 
@@ -241,6 +242,27 @@ final class MeetingRecorder: ObservableObject {
         return s == .down || s == .stalled || s == .dead
     }
 
+    /// The other side's channel while the meeting runs without it: nil when
+    /// it is up or no meeting runs (`armSystemJoin`).
+    private var systemJoin: SystemJoinEpisode?
+    private var systemJoinTimer: AnyCancellable?
+    /// Where this recorder hears that a display may be back
+    /// (`displaySignals`), and the watch that listens there while a meeting is
+    /// missing the other side — no longer.
+    private let displaySignals: [(center: NotificationCenter, name: Notification.Name)]
+    private var displayWatch: DisplayWatch?
+    /// A display may have come back while the meeting's first attempt was
+    /// still out, before any join was armed: the join asks at once.
+    private var displaysWokeBeforeJoin = false
+    /// The join's clock, read against `micClockStart`: the monotonic one in
+    /// the app; a test's own in tests.
+    var systemJoinClock: () -> SuspendingClock.Instant = { SuspendingClock.now }
+    /// What ticks the join: once a second on the main run loop in the app; a
+    /// test ticks by hand. Cancelled when the episode ends.
+    var systemJoinTicker: (@escaping () -> Void) -> AnyCancellable = { tick in
+        Timer.publish(every: 1, on: .main, in: .common).autoconnect().sink { _ in tick() }
+    }
+
     /// The meeting's start on the monotonic clock: the retry schedule and
     /// every recency test run on it, never on the wall clock.
     ///
@@ -353,9 +375,11 @@ final class MeetingRecorder: ObservableObject {
     /// ITER-026 v2 — manual-mode 2h heartbeat task.
     private var manualHeartbeatTask: Task<Void, Never>?
 
-    init(mic: AudioRecordingService, systemAudio: SystemAudioCaptureService) {
+    init(mic: AudioRecordingService, systemAudio: SystemAudioCaptureService,
+         displaySignals: [(center: NotificationCenter, name: Notification.Name)] = MeetingRecorder.displaySignals) {
         self.mic = mic
         self.systemAudio = systemAudio
+        self.displaySignals = displaySignals
 
         // Forward system audio error (most likely failure point — TCC, SCStream).
         // Forward nil TOO (ITER-050 B3.6): the old `if let err` swallowed the
@@ -449,8 +473,11 @@ final class MeetingRecorder: ObservableObject {
 
             // 1. Start system audio first — it's the path with TCC prompts.
             //    `start()` returns immediately; actual stream setup is async inside it.
+            //    Heard from here on, a display coming back reaches the join
+            //    this attempt may need (TASK-59 review).
+            self.listenForTheDisplays()
             do {
-                try self.systemAudio.start(leadingSilenceSeconds: 0, ask: ask)
+                try self.systemAudio.start(joining: nil, ask: ask)
             } catch {
                 self.startFailed("Meeting start failed: \(error.localizedDescription)")
                 return
@@ -521,7 +548,7 @@ final class MeetingRecorder: ObservableObject {
             NSLog("[MeetingRecorder] ✅ Recording (mic=%@, system=%@)",
                   self.micOnlyMode ? "NO" : "yes", self.systemAudioDown ? "NO" : "yes")
             self.armMicRecovery()
-            if self.systemAudioDown { self.armSystemJoin(gen: gen) }
+            if self.systemAudioDown { self.armSystemJoin() } else { self.endSystemJoin() }
 
             // ITER-026 v2 — auto-stop guards apply ONLY to gate-triggered
             // recordings. Manual recordings run unbounded; the only auto-
@@ -543,6 +570,7 @@ final class MeetingRecorder: ObservableObject {
     func startFailed(_ message: String) {
         lastError = message
         isStarting = false
+        endSystemJoin()
         onStartAbandoned?()
     }
 
@@ -739,6 +767,108 @@ final class MeetingRecorder: ObservableObject {
                        peakRMS: peak)
     }
 
+    // MARK: - System-audio join
+
+    /// Where the system says a display may be back: the displays woke, the
+    /// Mac woke, the screen was unlocked. ScreenCaptureKit lists no display
+    /// while they sleep (TASK-59: "0 displays" at 08:30, displays back at
+    /// 08:32:09); a meeting still without the other side asks for it on any
+    /// of these at once, not at its next attempt up to 30 s later.
+    nonisolated static var displaySignals: [(center: NotificationCenter, name: Notification.Name)] {
+        [(NSWorkspace.shared.notificationCenter, NSWorkspace.screensDidWakeNotification),
+         (NSWorkspace.shared.notificationCenter, NSWorkspace.didWakeNotification),
+         (DistributedNotificationCenter.default(), Notification.Name("com.apple.screenIsUnlocked"))]
+    }
+
+    /// A meeting that started without the other side keeps asking for it —
+    /// the courtesy `armMicRecovery` already extends to a dead microphone.
+    /// Ticked once a second, on the meeting's monotonic clock, like the mic's
+    /// recovery: the episode says when an attempt is due, the tick makes it
+    /// and reads how it ended. Nothing runs between ticks, so a stopped
+    /// meeting leaves nothing behind once its ticker is cancelled.
+    func armSystemJoin() {
+        guard let clockStart = micClockStart else { return }
+        let now = (systemJoinClock() - clockStart).seconds
+        systemJoin = SystemJoinEpisode(now: now)
+        systemJoinTimer = systemJoinTicker { [weak self] in self?.systemJoinTick() }
+        listenForTheDisplays()
+        if displaysWokeBeforeJoin {
+            displaysWokeBeforeJoin = false
+            NSLog("[MeetingRecorder] the displays may have come back while the meeting started — asking for system audio now")
+            systemJoin?.askNow(at: now)
+            systemJoinTick()
+        }
+    }
+
+    /// Listens for `displaySignals` from the meeting's first attempt at the
+    /// other side until the join ends. The observers' tokens used to be
+    /// dropped, so every recorder's stayed on the system's centers for good
+    /// (TASK-59 review); the watch removes its own when it goes — at
+    /// `endSystemJoin`, or with the recorder.
+    func listenForTheDisplays() {
+        guard displayWatch == nil else { return }
+        displaysWokeBeforeJoin = false
+        displayWatch = DisplayWatch(displaySignals) { [weak self] in self?.displaysMayBeBack() }
+    }
+
+    func systemJoinTick() {
+        guard var join = systemJoin, let clockStart = micClockStart else { return }
+        let now = (systemJoinClock() - clockStart).seconds
+        guard MeetingStartPolicy.shouldChaseSystem(isRecording: isRecording, systemUp: systemAudio.isRecording) else {
+            endSystemJoin()
+            if isRecording {
+                systemAudioDown = false
+                NSLog("[MeetingRecorder] ✅ system audio joined %.0fs in (attempt %d)", now, join.attempts)
+            }
+            return
+        }
+        if let since = join.attemptStartedAt {
+            let settled = !systemAudio.isStarting
+            guard settled || now - since >= MeetingStartPolicy.systemJoinBudgetSeconds else { return }
+            let why = settled ? (systemAudio.lastError ?? "no reason reported") : "did not come up within 5s"
+            // A setup that outlasted the budget tears itself down when it
+            // arrives: stop() retires its generation.
+            _ = systemAudio.stop()
+            join.attemptEnded(at: now)
+            NSLog("[MeetingRecorder] system-audio join %d failed: %@ — the meeting stays on the microphone, next attempt in %.0fs",
+                  join.attempts, why, join.nextAttemptAt - now)
+        }
+        if join.shouldAttempt(at: now) {
+            join.noteAttempt(at: now)
+            do {
+                try systemAudio.start(joining: clockStart)
+            } catch {
+                NSLog("[MeetingRecorder] system-audio join %d refused: %@",
+                      join.attempts, error.localizedDescription)
+                join.attemptEnded(at: now)
+            }
+        }
+        systemJoin = join
+    }
+
+    /// A display may be back (`displaySignals`): asked for now — or, with an
+    /// attempt in flight, the moment that one fails. Nothing to ask for when
+    /// no meeting is missing the other side.
+    func displaysMayBeBack() {
+        guard systemJoin != nil, let clockStart = micClockStart else {
+            // The meeting's first attempt is still out: the join it may arm
+            // asks at once instead of after its first delay.
+            displaysWokeBeforeJoin = true
+            return
+        }
+        systemJoin?.askNow(at: (systemJoinClock() - clockStart).seconds)
+        NSLog("[MeetingRecorder] the displays may be back — asking for system audio now")
+        systemJoinTick()
+    }
+
+    private func endSystemJoin() {
+        systemJoin = nil
+        systemJoinTimer?.cancel()
+        systemJoinTimer = nil
+        displayWatch = nil
+        displaysWokeBeforeJoin = false
+    }
+
     // MARK: - Mic recovery
 
     /// One signal, one episode, and a buffer that keeps its own timeline.
@@ -757,58 +887,6 @@ final class MeetingRecorder: ObservableObject {
     ///
     /// The one thing this cannot fix is a revoked microphone permission. The
     /// outage opens all the same so the banner says so; nothing is attempted.
-    /// A meeting that started without the other side keeps asking for it —
-    /// the courtesy `armMicRecovery` already extends to a dead microphone.
-    /// Bounded by `MeetingStartPolicy.maxSystemJoinAttempts`, because a chase
-    /// with no ceiling is a leak wearing a recovery's clothes.
-    private func armSystemJoin(gen: Int) {
-        let startedAt = recordingStartedAt ?? Date()
-        Task { [weak self] in
-            guard let self else { return }
-            var attempts = 0
-            while MeetingStartPolicy.shouldChaseSystem(isRecording: self.isRecording,
-                                                       systemUp: self.systemAudio.isRecording,
-                                                       attempts: attempts) {
-                try? await Task.sleep(for: .seconds(MeetingStartPolicy.systemJoinDelaySeconds))
-                guard self.liveGeneration == gen, self.isRecording else { return }
-                attempts += 1
-
-                // Joining mid-meeting means joining at the right second: the
-                // buffer is padded for everything this channel missed.
-                let elapsed = Date().timeIntervalSince(startedAt)
-                do {
-                    try self.systemAudio.start(leadingSilenceSeconds: elapsed)
-                } catch {
-                    NSLog("[MeetingRecorder] system-audio join %d/%d refused: %@",
-                          attempts, MeetingStartPolicy.maxSystemJoinAttempts, error.localizedDescription)
-                    continue
-                }
-                for _ in 0..<50 {
-                    if self.systemAudio.isRecording { break }
-                    if self.systemAudio.lastError != nil { break }
-                    try? await Task.sleep(for: .milliseconds(100))
-                }
-                guard self.liveGeneration == gen, self.isRecording else {
-                    _ = self.systemAudio.stop()
-                    return
-                }
-                if self.systemAudio.isRecording {
-                    self.systemAudioDown = false
-                    NSLog("[MeetingRecorder] ✅ system audio joined %.0fs in (attempt %d)", elapsed, attempts)
-                    return
-                }
-                _ = self.systemAudio.stop()
-                NSLog("[MeetingRecorder] system-audio join %d/%d failed: %@",
-                      attempts, MeetingStartPolicy.maxSystemJoinAttempts,
-                      self.systemAudio.lastError ?? "no reason reported")
-            }
-            if self.isRecording, !self.systemAudio.isRecording {
-                NSLog("[MeetingRecorder] system audio did not join after %d attempts — the meeting stays on the microphone",
-                      MeetingStartPolicy.maxSystemJoinAttempts)
-            }
-        }
-    }
-
     private func armMicRecovery() {
         micOutage = nil
         micCarriedLoss = false
@@ -1062,6 +1140,7 @@ final class MeetingRecorder: ObservableObject {
     private func disarmAutoStopGuards() {
         micWatchdogTimer?.cancel()
         micWatchdogTimer = nil
+        endSystemJoin()
         // A recovery cut short must not leave the NEXT recording bound to the
         // built-in mic instead of the device the user chose.
         mic.preferBuiltInInput = false
@@ -1157,5 +1236,25 @@ final class MeetingRecorder: ObservableObject {
         }
 
         return mixed
+    }
+}
+
+/// Listens for the signals it was given for as long as it lives, and no
+/// longer: every observer it adds, it removes when it goes. Delivered on the
+/// main queue.
+final class DisplayWatch {
+    private let observers: [(center: NotificationCenter, token: NSObjectProtocol)]
+
+    init(_ signals: [(center: NotificationCenter, name: Notification.Name)],
+         heard: @escaping @MainActor () -> Void) {
+        observers = signals.map { signal in
+            (signal.center, signal.center.addObserver(forName: signal.name, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { heard() }
+            })
+        }
+    }
+
+    deinit {
+        for observer in observers { observer.center.removeObserver(observer.token) }
     }
 }

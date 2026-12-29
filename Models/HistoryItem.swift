@@ -30,9 +30,11 @@ final class HistoryItem {
     /// ITER-083 — the order a conversation's parts are read in, by every reader
     /// of a transcript: recording order, ties in save order. Save order alone
     /// put a short part before a longer, earlier one whose transcription
-    /// finished later.
+    /// finished later. TASK-57: parts with the same times are ordered by id, so
+    /// two reads of one call (an agent's pages) never swap them.
     static func inRecordingOrder(_ a: HistoryItem, _ b: HistoryItem) -> Bool {
-        (a.recordedAt ?? a.createdAt, a.createdAt) < (b.recordedAt ?? b.createdAt, b.createdAt)
+        (a.recordedAt ?? a.createdAt, a.createdAt, a.id.uuidString)
+            < (b.recordedAt ?? b.createdAt, b.createdAt, b.id.uuidString)
     }
 
     /// The best available text: processed if available, otherwise raw.

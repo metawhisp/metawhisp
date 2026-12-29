@@ -276,6 +276,18 @@ public enum TrackerArgs {
         return (limit, days)
     }
 
+    /// `read_conversation` (TASK-57): the call's id, where to start and how many characters, at most
+    /// `TrackerTranscript.maxLimit`.
+    public static func readConversation(_ args: [String: JSONValue]) throws -> (id: String, offset: Int, limit: Int) {
+        let r = Reader(args, allowed: ["id", "offset", "limit"])
+        let id = try r.string("id", required: true, min: 1, max: 50)!
+        let offset = try r.integer("offset", min: 0, max: TrackerTranscript.maxOffset) ?? 0
+        let limit = try r.integer("limit", min: TrackerTranscript.minLimit, max: TrackerTranscript.maxLimit)
+            ?? TrackerTranscript.defaultLimit
+        try r.finish()
+        return (id, offset, limit)
+    }
+
     // MARK: - Reader
 
     struct Reader {

@@ -86,7 +86,7 @@ final class AutomaticStartPermissionTests: XCTestCase {
         system.askForScreenRecording = { _ in asks += 1; return false }
         try? system.start()                         // an auto-started meeting
         spin()
-        try? system.start(leadingSilenceSeconds: 30)  // a mid-meeting join
+        try? system.start(joining: SuspendingClock.now - .seconds(30))  // a mid-meeting join
         spin()
         XCTAssertEqual(asks, 0)
         XCTAssertFalse(system.isStarting)
@@ -98,7 +98,7 @@ final class AutomaticStartPermissionTests: XCTestCase {
         var asks = 0
         system.screenRecordingGranted = { false }
         system.askForScreenRecording = { _ in asks += 1; return false }
-        try? system.start(leadingSilenceSeconds: 0, ask: PermissionAsk())
+        try? system.start(joining: nil, ask: PermissionAsk())
         spin()
         XCTAssertEqual(asks, 1)
     }

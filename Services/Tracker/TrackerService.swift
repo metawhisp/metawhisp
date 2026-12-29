@@ -146,6 +146,9 @@ final class TrackerService: ObservableObject {
             case "recent_conversations":
                 let r = try TrackerArgs.recent(a)
                 return .success(try conversations(matching: nil, limit: r.limit, sinceDays: r.sinceDays))
+            case "read_conversation":
+                let r = try TrackerArgs.readConversation(a)
+                return .success(try readConversation(id: r.id, offset: r.offset, limit: r.limit))
             default:
                 throw TrackerFailure.validation("Unknown operation: \(request.op)")
             }
@@ -540,10 +543,15 @@ final class TrackerService: ObservableObject {
         }.joined(separator: "\n")
     }
 
+    /// The conversations agents see, in listings and in `read_conversation` alike: finished and not deleted (D3).
+    nonisolated static func agentsSee() -> Predicate<Conversation> {
+        #Predicate { !$0.discarded && $0.finishedAt != nil && $0.status == "completed" }
+    }
+
     func conversations(matching query: String?, limit: Int, sinceDays: Int?) throws -> String {
         let ctx = Self.freshContext(main)
         let all = try ctx.fetch(FetchDescriptor<Conversation>(
-            predicate: #Predicate { !$0.discarded && $0.finishedAt != nil && $0.status == "completed" },
+            predicate: Self.agentsSee(),
             sortBy: [SortDescriptor(\.startedAt, order: .reverse)]))
         let cutoff = sinceDays.map { now().addingTimeInterval(-Double($0) * 86_400) }
         let hits = all.filter { c in
@@ -556,10 +564,38 @@ final class TrackerService: ObservableObject {
         return hits.map { c in
             var s = "## \(c.title ?? "Untitled")"
             if let p = c.primaryProject, !p.isEmpty { s += " (project: \(p))" }
+            s += "\n  id: \(c.id.uuidString)"
             s += "\n  \(TrackerFormat.timestamp(c.finishedAt ?? c.startedAt))"
             if let o = c.overview, !o.isEmpty { s += "\n  \(o)" }
             return s
         }.joined(separator: "\n\n")
+    }
+
+    /// TASK-57 — one page of a conversation's transcript: its parts (`HistoryItem`) in recording order, read on a
+    /// fresh context, only this call's rows. A fetch that fails is an error, never an empty transcript.
+    func readConversation(id raw: String, offset: Int, limit: Int) throws -> String {
+        let notFound = TrackerFailure.validation("No finished conversation with id \(raw). Use an id from "
+                                                 + "recent_conversations or search_conversations.")
+        guard let id = UUID(uuidString: raw.trimmingCharacters(in: .whitespaces)) else { throw notFound }
+        let ctx = Self.freshContext(main)
+        var byId = FetchDescriptor<Conversation>(predicate: #Predicate { $0.id == id })
+        byId.fetchLimit = 1
+        guard let c = try ctx.fetch(byId).first, try Self.agentsSee().evaluate(c) else { throw notFound }
+        let parts = try ctx.fetch(FetchDescriptor<HistoryItem>(predicate: #Predicate { $0.conversationId == id }))
+            .sorted(by: HistoryItem.inRecordingOrder)
+            .map { TranscriptPart(text: $0.displayText, recordedFrom: $0.recordedAt, recordedUntil: $0.recordedUntil,
+                                  savedAt: $0.createdAt) }
+        let text = TrackerTranscript.text(parts)
+
+        var head = "## \(c.title ?? "Untitled")\nid: \(id.uuidString)\n"
+            + (c.source == "meeting" ? "call" : c.source == "dictation" ? "voice note" : c.source)
+            + " · \(TrackerFormat.timestamp(c.finishedAt ?? c.startedAt))"
+        if let p = c.primaryProject, !p.isEmpty { head += " · project: \(p)" }
+        // Only a read from the start learns there is no text; a later offset is past the end (total 0) like any other.
+        if text.isEmpty && offset == 0 { return head + "\n\nThis conversation has no transcript text." }
+        let page = try TrackerTranscript.page(text, offset: offset, limit: limit)
+        return head + "\nTranscript characters \(page.start)–\(page.end) of \(page.total):\n\n" + page.text + "\n\n"
+            + (page.isLast ? "End of transcript." : "Next: read_conversation id=\(id.uuidString) offset=\(page.end)")
     }
 
     // MARK: - Rows

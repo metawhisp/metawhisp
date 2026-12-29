@@ -116,6 +116,10 @@ final class TranscriptionCoordinator: ObservableObject {
     /// Saves the audio of a failed transcription to the Recovery folder; tests
     /// pass their own, so nothing is written to a real folder.
     var saveRecoveryAudio: @MainActor ([Float]) -> URL? = { TranscriptionCoordinator.saveSamplesAsWav($0) }
+    /// TASK-74 step 1 — puts a dictation's text into the app it began in; returns once ⌘V is sent, or why it was not.
+    lazy var insert: @MainActor (String) async -> TextInsertionService.InsertOutcome = { [unowned self] text in
+        await self.textInserter.insertWhenSent(text: text)
+    }
 
     /// The speech in a recording, nil when it holds none (TASK-7); tests may hold the answer.
     var speechIn: @Sendable ([Float]) async -> [Float]? = { await TranscriptionCoordinator.speech(in: $0) }
@@ -605,6 +609,8 @@ final class TranscriptionCoordinator: ObservableObject {
     private func microphoneAnswered(_ error: Error?, session: Int) {
         guard stage == .recording, recorder.captureSession == session else { return }   // stopped or replaced meanwhile
         guard let error else {
+            // TASK-74 step 4: warm only after capture opened; the detached request never delays recording.
+            if usesCloud { (cloudEngine as? CloudWhisperEngine)?.warmForDictation() }
             soundService.playStart()
             NSLog("[Coordinator] ✅ Recording started (translate=%@)", translateNext ? "YES" : "NO")
             return
@@ -626,6 +632,9 @@ final class TranscriptionCoordinator: ObservableObject {
 
     private func stopAndTranscribe() {
         let samples = recorder.stop()
+        // TASK-74 step 0 — the dictation's timing lines share its id and count from the key that stopped it, if one did.
+        let trace = DictationTrace()
+        trace.mark("stop", String(format: "from=%@ audio=%.1fs", trace.from, Double(samples.count) / 16_000))
         // The voice question this recording was for, if any, goes with its
         // audio to the transcript (ITER-079) — whichever control stopped it.
         let question = voiceQuestion
@@ -694,8 +703,10 @@ final class TranscriptionCoordinator: ObservableObject {
         }
 
         let transcription = Task {
-            await transcribe(samples: samples, shouldTranslate: shouldTranslate, rms: rms, question: question,
-                             micLoss: micLoss, placeRead: placeRead)
+            await DictationTrace.$current.withValue(trace) {
+                await transcribe(samples: samples, shouldTranslate: shouldTranslate, rms: rms, question: question,
+                                 micLoss: micLoss, placeRead: placeRead)
+            }
             if let question, voiceTranscription?.question == question { voiceTranscription = nil }
         }
         if let question { voiceTranscription = (question, transcription) }
@@ -748,6 +759,7 @@ final class TranscriptionCoordinator: ObservableObject {
         // recording without speech is not sent, and ends as quietly as one too quiet to hear; the Recovery folder
         // still gets the recording as it was made.
         let found = await speechIn(samples)
+        DictationTrace.mark("speech", found == nil ? "none" : "found")
         // Closed with Esc while its speech was looked for: the closing freed the coordinator, which may be recording
         // the next question by now — nothing of this one is sent, and the stage is left alone.
         if isClosed(question) {
@@ -805,6 +817,8 @@ final class TranscriptionCoordinator: ObservableObject {
             let promptWords = TranscriptionLanguageResolver.enginePromptWords(language: lang)
             let result: TranscriptionResult
             do {
+                DictationTrace.mark("send", String(format: "audio=%.1fs engine=%@", Double(speech.count) / 16_000,
+                                                   currentEngine === cloudEngine ? "cloud" : "on-device"))
                 result = try await currentEngine.transcribe(audioSamples: speech, language: lang, promptWords: promptWords)
             } catch TranscriptionError.cloudLimit(let resetAt) {
                 // TASK-26 — the account's cloud dictation is used up (the cloud engine recorded the pause): this
@@ -816,8 +830,11 @@ final class TranscriptionCoordinator: ObservableObject {
                 guard let next = await engineWhenReady(within: engineWaitLimit) else {
                     throw TranscriptionError.cloudLimit(resetAt: resetAt)
                 }
+                DictationTrace.mark("send", String(format: "audio=%.1fs engine=%@ after=cloud_limit",
+                                                   Double(speech.count) / 16_000, next === cloudEngine ? "cloud" : "on-device"))
                 result = try await next.transcribe(audioSamples: speech, language: lang, promptWords: promptWords)
             }
+            DictationTrace.mark("answer")
             // Closed with Esc while it was transcribed: nothing of it is kept —
             // not the clipboard, not the history, not an answer (ITER-079).
             if isClosed(question) {
@@ -914,6 +931,9 @@ final class TranscriptionCoordinator: ObservableObject {
 
             let needsProcess = (textProcessor?.needsProcessing ?? false) || shouldTranslate
             var postProcessingError: String?
+            // Final speed review, P2 — what came of the cleanup, for the `text` timing line: a refused cleanup (the AI
+            // allowance used up) is a shorter path, and the speed median counts only cleaned dictations.
+            var cleanup = "no"
             if let processor = textProcessor, needsProcess {
                 stage = .postProcessing
                 do {
@@ -923,11 +943,13 @@ final class TranscriptionCoordinator: ObservableObject {
                         : nil
                     let (processed, wasProcessed) = try await processor.process(finalText, translate: shouldTranslate,
                                                                                 place: place)
+                    cleanup = wasProcessed ? "done" : "skipped"
                     if wasProcessed {
                         finalText = processed
                         NSLog("[Coordinator] ✅ Post-processed: %d chars", processed.count)
                     }
                 } catch {
+                    cleanup = "failed"
                     NSLog("[Coordinator] ⚠️ Post-processing failed: %@", error.localizedDescription)
                     NSLog("[Coordinator] continuing with UNPROCESSED text (%d chars, translate=%@) — no translation applied", finalText.count, shouldTranslate ? "YES" : "NO")
                     postProcessingError = error.localizedDescription
@@ -967,50 +989,43 @@ final class TranscriptionCoordinator: ObservableObject {
             // raw transcript (displayText falls back to the raw text otherwise).
             // A voice question is no dictation: MetaChat keeps it (ITER-076
             // stage 3, № 2; the ITER-075 plan, step 4.2).
-            if question == nil, let hs = historyService {
-                let item = hs.save(result)
-                NSLog("[Coordinator] history %@ (translatedTo=%@, %d chars)", item == nil ? "NOT saved" : "saved", shouldTranslate ? settings.translateTo : "-", finalText.count)
-                NSLog("[Coordinator] History save: %@", item == nil ? "SKIPPED (store degraded or save failed)" : "OK")
-                item?.processedText = (finalText == result.text) ? nil : finalText
-                // The Library and the statistics count what was recorded, not only the speech that was sent (TASK-7).
-                item?.audioDuration = Double(samples.count) / 16_000
-                item?.translatedTo = shouldTranslate ? settings.translateTo : nil
-                item?.modelName = settings.selectedModel
-                item?.source = audioSourceLabel
-                // Assign to Conversation (C1.1) — sets conversationId on the item.
-                if let item {
-                    conversationGrouper?.assign(historyItem: item)
-                    // ITER-035 v2 — export this dictation as a markdown file in the
-                    // user's Obsidian vault. Fire-and-forget; ObsidianExporter gates.
-                    if let exporter = obsidianExporter {
-                        let itemID = item.id
-                        Task { @MainActor in
-                            await exporter.exportHistoryItem(itemID)
-                        }
-                    }
-                }
-            }
+            // TASK-74 step 1 — the paste goes first and the history after it: the save and its grouping took 0.19 s of
+            // the main thread before every paste. What the record keeps is read now, before the paste waits, so a
+            // language or model changed meanwhile does not reach it.
+            let pastes = settings.autoSubmit
+            DictationTrace.mark("text", "processed=\(cleanup)")
+            let record = HistoryRecord(processedText: (finalText == result.text) ? nil : finalText,
+                                       audioDuration: Double(samples.count) / 16_000,
+                                       translatedTo: shouldTranslate ? settings.translateTo : nil,
+                                       modelName: settings.selectedModel, source: audioSourceLabel)
 
             // Voice question mode (Phase 6) — route to MetaChat instead of clipboard paste.
             if let question {
                 NSLog("[Coordinator] 🎤 Voice question transcript → MetaChat (%d chars)", finalText.count)
                 answerVoiceQuestion(question, finalText)
                 // Skip clipboard / paste for voice questions.
-            } else if settings.autoSubmit {
-                let outcome = textInserter.insertResult(text: finalText)
-                switch outcome {
-                case .autoPasted:
-                    // Auto-learn corrections after successful paste.
-                    correctionMonitor?.startMonitoring(pastedText: finalText)
-                case .clipboardOnly:
-                    report("Copied to clipboard — press ⌘V to paste")
-                case .clipboardFailed:
-                    // Honest message — clipboard write actually failed (race
-                    // with another process owning the pasteboard). User
-                    // manually pressing ⌘V would paste nothing. Tell them
-                    // where to recover from.
-                    report("Clipboard write failed — recover from Library → History")
+            } else {
+                if pastes {
+                    // The stage stays as it is while the paste waits: a key press now is ignored as during processing.
+                    DictationTrace.mark("insert")
+                    let outcome = await insert(finalText)
+                    DictationTrace.mark("pasted", "outcome=\(outcome)")
+                    switch outcome {
+                    case .autoPasted:
+                        // Auto-learn corrections after successful paste.
+                        correctionMonitor?.startMonitoring(pastedText: finalText)
+                    case .clipboardOnly:
+                        report("Copied to clipboard — press ⌘V to paste")
+                    case .clipboardFailed:
+                        // Honest message — clipboard write actually failed (race
+                        // with another process owning the pasteboard). User
+                        // manually pressing ⌘V would paste nothing. Tell them
+                        // where to recover from.
+                        report("Clipboard write failed — recover from Library → History")
+                    }
                 }
+                if let hs = historyService { keep(result, as: record, in: hs, finalText: finalText) }
+                DictationTrace.mark("kept")
             }
 
             // Memory + task extractors no longer fire per-transcript. They run once on
@@ -1019,8 +1034,8 @@ final class TranscriptionCoordinator: ObservableObject {
             // spec://BACKLOG#B1
 
             soundService.playSuccess()
-            NSLog("[Coordinator] ✅ Dictation done: translate=%@, %d chars, autoPaste=%@", shouldTranslate ? "YES" : "NO", finalText.count, settings.autoSubmit ? "ON" : "OFF")
-            NSLog("[Coordinator] ✅ Done: %d chars, autoPaste=%@", finalText.count, settings.autoSubmit ? "on" : "off")
+            NSLog("[Coordinator] ✅ Dictation done: translate=%@, %d chars, autoPaste=%@", shouldTranslate ? "YES" : "NO", finalText.count, pastes ? "ON" : "OFF")
+            NSLog("[Coordinator] ✅ Done: %d chars, autoPaste=%@", finalText.count, pastes ? "on" : "off")
             stage = .idle
 
         } catch {
@@ -1046,6 +1061,40 @@ final class TranscriptionCoordinator: ObservableObject {
             abortVoiceQuestion(question, reason: "Transcription failed: \(baseMsg)")
             soundService.playError()
             stage = .idle
+        }
+    }
+
+    /// What a dictation's history record keeps besides the transcript, read before the paste waits (TASK-74 step 1).
+    struct HistoryRecord: Equatable {
+        let processedText: String?
+        let audioDuration: Double
+        let translatedTo: String?
+        let modelName: String
+        let source: String
+    }
+
+    /// Saves a dictation to the history, groups it into its conversation and exports it — in that order, as before.
+    private func keep(_ result: TranscriptionResult, as record: HistoryRecord, in hs: HistoryService, finalText: String) {
+        let item = hs.save(result) { item in
+            item.processedText = record.processedText
+            // The Library and the statistics count what was recorded, not only the speech that was sent (TASK-7).
+            item.audioDuration = record.audioDuration
+            item.translatedTo = record.translatedTo
+            item.modelName = record.modelName
+            item.source = record.source
+        }
+        NSLog("[Coordinator] history %@ (translatedTo=%@, %d chars)", item == nil ? "NOT saved" : "saved", record.translatedTo ?? "-", finalText.count)
+        NSLog("[Coordinator] History save: %@", item == nil ? "SKIPPED (store degraded or save failed)" : "OK")
+        guard let item else { return }
+        // Assign to Conversation (C1.1) — sets conversationId on the item.
+        conversationGrouper?.assign(historyItem: item)
+        // ITER-035 v2 — export this dictation as a markdown file in the
+        // user's Obsidian vault. Fire-and-forget; ObsidianExporter gates.
+        if let exporter = obsidianExporter {
+            let itemID = item.id
+            Task { @MainActor in
+                await exporter.exportHistoryItem(itemID)
+            }
         }
     }
 
@@ -1135,9 +1184,11 @@ final class TranscriptionCoordinator: ObservableObject {
 
     // MARK: - Audio Analysis
 
-    /// The speech in a recording, judged off the main thread (TASK-7); nil when it holds none.
+    /// The speech in a recording, judged off the main thread (TASK-7); nil when it holds none. It waits for the
+    /// classifier's one load per process when that load is under way or not yet started (TASK-74 step 2).
     nonisolated static func speech(in samples: [Float]) async -> [Float]? {
-        await Task.detached(priority: .userInitiated) { SpeechInRecording.speechOnly(samples) }.value
+        await SpeechWarmUp.shared.ready()
+        return await Task.detached(priority: .userInitiated) { SpeechInRecording.speechOnly(samples) }.value
     }
 
     /// Calculate RMS energy of audio samples.

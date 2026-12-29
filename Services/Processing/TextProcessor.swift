@@ -310,6 +310,22 @@ final class TextProcessor {
         return body
     }
 
+    /// Sends a `/api/pro/process` request; it writes its own `[Timing]` line (TASK-74 step 0). A dictation's cleanup
+    /// rides the dictation's own connection, the one that just brought its text (TASK-74, DictationConnection): the
+    /// shared connection may be the one its transcription stalled on. A dictation is any recording inside a
+    /// `DictationTrace`, a MetaChat voice question included. Other callers (selected-text translation) keep the shared
+    /// connection. With local transcription the dictation's connection may be cold: one connection setup (82 ms on
+    /// 2026-12-20) instead of a possibly warm, possibly stalled shared one.
+    nonisolated static func sendCleanup(_ request: URLRequest,
+                                        connection: DictationConnection = .shared) async throws -> (Data, URLResponse) {
+        guard DictationTrace.current != nil else {
+            return try await RequestTiming.data(for: request, session: .shared, route: "process", attempt: "1.1")
+        }
+        return try await connection.with {
+            try await RequestTiming.data(for: request, session: $0, route: "process", attempt: "1.1")
+        }
+    }
+
     /// Server proxy for Pro users.
     private func processViaProxy(text: String, mode: ProcessingMode, translateTo: String, place: PlaceAddress? = nil,
                                  licenseKey: String) async throws -> String {
@@ -332,7 +348,7 @@ final class TextProcessor {
         let body = Self.proxyBody(text: text, mode: mode, translateTo: translateTo, language: detectedLang, place: place)
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await Self.sendCleanup(request)
 
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
             let bodyStr = String(data: data, encoding: .utf8) ?? ""

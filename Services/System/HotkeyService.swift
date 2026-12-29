@@ -60,13 +60,15 @@ final class HotkeyService: ObservableObject {
 
     private var callbackDelivery: Task<Void, Never>?
 
-    /// Snapshot the callback and serialize it after earlier key actions, off the monitor stack.
+    /// Snapshot the callback and serialize it after earlier key actions, off the monitor stack. The callback runs knowing
+    /// when its key was pressed (`KeyPress.at`, TASK-74 step 0): the wait for the main thread counts in a dictation's time.
     private func deliver(_ callback: (() -> Void)?) {
         guard let callback else { return }
         let previous = callbackDelivery
+        let pressed = eventAt ?? ContinuousClock.now
         callbackDelivery = Task { @MainActor in
             await previous?.value
-            callback()
+            KeyPress.$at.withValue(pressed) { callback() }
         }
     }
 
@@ -118,7 +120,20 @@ final class HotkeyService: ObservableObject {
     }
 
     private func handleFlagsChanged(_ event: NSEvent) {
-        handleDeviceFlags(event.modifierFlags.rawValue & 0xFFFF)
+        handleDeviceFlags(event.modifierFlags.rawValue & 0xFFFF,
+                          at: Self.instant(ofEventAt: event.timestamp, uptime: ProcessInfo.processInfo.systemUptime, now: .now))
+    }
+
+    /// When the key event being handled happened (final speed review, P2): a main thread busy before the monitor ran
+    /// still counts in a dictation's time. Nil outside an event's handling and for scheduled actions (long presses).
+    private var eventAt: ContinuousClock.Instant?
+
+    /// The moment an event happened, from its `timestamp` (seconds since startup, the clock of `systemUptime`): that
+    /// many seconds before `now`. An event with no time (synthetic, 0) or one ahead of `uptime` counts from `now`.
+    nonisolated static func instant(ofEventAt timestamp: TimeInterval, uptime: TimeInterval,
+                                    now: ContinuousClock.Instant) -> ContinuousClock.Instant {
+        guard timestamp > 0, timestamp <= uptime else { return now }
+        return now - .seconds(uptime - timestamp)
     }
 
     /// The device modifier bits of a flags-changed event: `NX_DEVICERCMDKEYMASK`
@@ -126,7 +141,9 @@ final class HotkeyService: ObservableObject {
     ///
     /// Split out of `handleFlagsChanged` so the tests can drive the Right ⌥
     /// and Right ⌘ state without an NSEvent.
-    func handleDeviceFlags(_ deviceFlags: UInt) {
+    func handleDeviceFlags(_ deviceFlags: UInt, at instant: ContinuousClock.Instant? = nil) {
+        eventAt = instant
+        defer { eventAt = nil }
         // Right ⌘ — toggle or PTT depending on settings
         handleRightCmd(isDown: deviceFlags & Self.rightCmdMask != 0)
         // Right ⌥ — tap + long-press (dedicated handler)

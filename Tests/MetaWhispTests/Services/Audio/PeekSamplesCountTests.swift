@@ -63,8 +63,10 @@ final class PeekSamplesCountTests: XCTestCase {
     func testTheSystemChannelPeekReadsOnlyItsWindow() throws {
         let system = SystemAudioCaptureService()
         system.screenRecordingGranted = { false }
-        try system.start(leadingSilenceSeconds: 1)
+        try system.start(joining: nil)
         defer { system.stop() }
+        system.deliver([Float](repeating: 0, count: 16_000), capturedAt: .now,
+                       attempt: system.captureSession)   // one second of the other side
 
         XCTAssertEqual(system.currentSampleCount, 16_000, "the test buffer is not one second")
         XCTAssertEqual(system.peekSamples(from: 100, count: 50).count, 50,

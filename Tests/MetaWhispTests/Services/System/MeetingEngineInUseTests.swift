@@ -215,7 +215,7 @@ final class MeetingEngineInUseTests: XCTestCase {
         let cloud = try codeLines("Services/Transcription/CloudWhisperEngine.swift")
         let marks = cloud.indices.filter { cloud[$0].contains("viaProProxy: true") }
         XCTAssertEqual(marks.count, 1, "one way says it")
-        let proxyPath = try XCTUnwrap(cloud.firstIndex { $0.contains("private func transcribeViaProxy(") })
+        let proxyPath = try XCTUnwrap(cloud.firstIndex { $0.contains("func transcribeViaProxy(") })
         let directPath = try XCTUnwrap(cloud.firstIndex { $0.contains("private func transcribeDirect(") })
         XCTAssertTrue(marks.allSatisfy { $0 > proxyPath && $0 < directPath }, "the proxy's")
     }

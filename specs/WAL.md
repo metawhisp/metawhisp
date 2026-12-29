@@ -1,3 +1,26 @@
+## Session 2026-12-10 → 12-16 — TASK-57, agents read a call's transcript (feat/call-transcript-mcp, not released)
+
+DONE: `recent_conversations` / `search_conversations` show each call's id; new MCP tool `read_conversation` pages a
+call's transcript (default 20,000 characters, up to 60,000), parts in recording order under their times, `Me:` /
+`Them:` kept; no Settings switch (owner). Codex design review ACCEPT WITH CHANGES, all adopted. Rebased onto shipped
+1.5.3 (532bc53). Red proof at 83ed41a; focused suites 343 run / 0 failed / 1 env skip; 4 mutations caught. Details in
+TASK-57 (MetaWhisp) and FEAT-0006 §6.
+Reviews on 12-16: Codex ACCEPT (one P3, fixed in 6f40dd3); MiniMax NOT ACCEPT, no P1 left after the coordinator's
+check. Its P2s are closed: the tool and guide call a transcript quoted data (a2c6e02); processed text and its raw
+fallback, a completed call with no end, and a read over MCP are now tested (5ae9f46). Focused suites: 348 run, 0 failed.
+Release critic RC-5 (P2), fixed 5dcdc14 (red dd78b96): a page was bounded in characters only; 19,000 characters
+of combining marks (11.4 MB) failed over the real socket as "answer was too long". A page is now also at most
+512 KiB of UTF-8; one character over that is refused by offset with where to read on. Focused suites: 353 run, 0
+failed; 2 mutations caught. Measured in that test (12-16): reading the 11.4 MB transcript to its end took 13 s.
+TODO: merge into the next release line; the full gate (owner's word, it opens windows); a live read through Claude Code
+on the installed app.
+BACKLOG (P3, review 12-16): the tie-break test checks against the same comparator, not the UUIDs' own order; no
+120,000-character fixture (the long call is about 22,000); a page rebuilds the whole transcript on the main actor and
+its time on a 120,000-character call is unmeasured.
+NOTE (not RC-5, not fixed): the page's head shows the conversation title, which no code caps in length; the
+listings echo titles and overviews the same way. An answer over the client's 8 MiB line still reads as
+APP_UNAVAILABLE for any tool.
+
 ## Session 2026-12-03 — TASK-38, the agent on the user's own key (feat/agent-own-key, not released)
 
 DONE: route, own-key brain (three wire formats), own-key risk check, honest disclosure and failure lines; details in

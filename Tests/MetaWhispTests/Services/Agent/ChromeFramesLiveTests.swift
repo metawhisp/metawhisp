@@ -486,7 +486,8 @@ final class ChromeFramesLiveTests: XCTestCase {
         let began = ContinuousClock.now
         let held = try await bridge.frames(of: tab)
         XCTAssertLessThan(ContinuousClock.now - began, .seconds(8), "no listing held up")
-        XCTAssertEqual(held.frames.map(\.identity), ["/://"], "the page's own frame: \(held)")
+        XCTAssertTrue(Self.site170Listings.contains { [$0[0]] == held.frames.map(\.identity) },
+                      "the page's own frame: \(held)")
         XCTAssertEqual(held.unread, 3, "the three frames left out, each counted: \(held)")
         XCTAssertEqual(held.unknown, 0, "each was listed before: what it holds is known")
     }
@@ -550,7 +551,7 @@ final class ChromeFramesLiveTests: XCTestCase {
         defer { world.stop() }
         let proxy = try XCTUnwrap(world.proxy)
         let (tab, _) = try await world.open("https://site-170.test/")
-        let before = try await frames(of: tab, world, until: { $0.map(\.identity) == Self.site170Frames })
+        let before = try await frames(of: tab, world, until: { Self.site170Listings.contains($0.map(\.identity)) })
         // Every session a frame of another site was asked on before the
         // reload: the widget's, and the third site's inside it.
         let asked = Set(proxy.messages.compactMap { try? CDPValue.decode($0) }
@@ -564,7 +565,7 @@ final class ChromeFramesLiveTests: XCTestCase {
         let old = Set(before.compactMap(\.tab.frame))
         _ = try? await world.bridge.runInPage("setTimeout(() => location.reload(), 0), 'x'", in: tab)
         let after = try await frames(of: tab, world, until: { listed in
-            listed.map(\.identity) == Self.site170Frames && listed.allSatisfy { !old.contains($0.tab.frame ?? "") }
+            Self.site170Listings.contains(listed.map(\.identity)) && listed.allSatisfy { !old.contains($0.tab.frame ?? "") }
         })
         // What was asked is read from the messages that went out, not from how
         // long the listing took: a busy machine slows a listing that asks no
@@ -583,8 +584,14 @@ final class ChromeFramesLiveTests: XCTestCase {
     /// button and the third site's frame. Four frames are listed before the
     /// third site's frame has left its first blank page — then it is a twin of
     /// the srcdoc button (gate 2026-10-06 16:20) — so a wait asks for these.
-    private static let site170Frames = ["/://", "/https://site-171.test", "/https://site-171.test/://",
-                                        "/https://site-171.test/https://site-172.test"]
+    /// A srcdoc frame's origin is the one it inherits from its holder, as the
+    /// HTML standard has it, and so Chrome reports it from 159 on; before, it
+    /// reported "://" (gate 2026-12-16). Either is who that frame is.
+    private static let site170Listings = [
+        ["/https://site-170.test", "/https://site-171.test", "/https://site-171.test/https://site-171.test",
+         "/https://site-171.test/https://site-172.test"],
+        ["/://", "/https://site-171.test", "/https://site-171.test/://", "/https://site-171.test/https://site-172.test"],
+    ]
 
     /// The tab's frames once their listing is `done` — 10 s at most, each
     /// listing in less than 8 s.

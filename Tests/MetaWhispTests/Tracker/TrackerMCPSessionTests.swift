@@ -50,7 +50,7 @@ final class TrackerMCPSessionTests: XCTestCase {
         let names = tools.compactMap { $0.objectValue?["name"]?.stringValue }
         XCTAssertEqual(Set(names), ["get_metawhisp_instructions", "task_create", "task_list", "task_search", "task_view",
                                     "task_edit", "task_archive", "task_restore", "task_delete", "search_memories",
-                                    "search_conversations", "recent_conversations"])
+                                    "search_conversations", "recent_conversations", "read_conversation"])
         for tool in tools {
             let schema = try XCTUnwrap(tool.objectValue?["inputSchema"]?.objectValue)
             XCTAssertEqual(schema["type"], .string("object"))

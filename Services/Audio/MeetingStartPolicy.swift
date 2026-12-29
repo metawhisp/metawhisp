@@ -26,18 +26,74 @@ enum MeetingStartPolicy {
         return .record(mic: micAvailable, system: systemAvailable)
     }
 
-    /// How many times a meeting asks for the channel it started without.
-    /// Bounded, because a chase that never ends is a leak wearing a recovery's
-    /// clothes: system audio that is refused at 08:30 is usually refused at
-    /// 08:31 too, and the banner already tells the truth.
-    static let maxSystemJoinAttempts = 5
-
-    /// Between attempts. Long enough that a stuck ScreenCaptureKit is given
-    /// room to recover, short enough that a channel which comes back joins a
-    /// meeting still worth joining.
+    /// How often a meeting asks for the channel it started without — and for
+    /// how long: for as long as it runs. The first tries come ten seconds
+    /// apart, for a ScreenCaptureKit that hiccups; then one every thirty
+    /// seconds, a pace that cannot spin. There is no ceiling: system audio
+    /// refused while the displays sleep comes back when they wake, and a
+    /// chase that had given up after five tries left a two-hour meeting
+    /// without the other side although the displays were back two minutes
+    /// in (owner's log, 2026-12-10 08:30, TASK-59). The chase ends with the
+    /// meeting, or when the channel joins.
+    static let fastSystemJoinAttempts = 5
     static let systemJoinDelaySeconds: Double = 10
+    static let slowSystemJoinDelaySeconds: Double = 30
 
-    static func shouldChaseSystem(isRecording: Bool, systemUp: Bool, attempts: Int) -> Bool {
-        isRecording && !systemUp && attempts < maxSystemJoinAttempts
+    static func systemJoinDelay(afterAttempts attempts: Int) -> Double {
+        attempts < fastSystemJoinAttempts ? systemJoinDelaySeconds : slowSystemJoinDelaySeconds
+    }
+
+    /// How long one attempt may take to bring the channel up. ScreenCaptureKit
+    /// sets up in 100–500 ms; a setup that outlasts this is retired, so a late
+    /// arrival tears itself down instead of recording into the void.
+    static let systemJoinBudgetSeconds: Double = 5
+
+    static func shouldChaseSystem(isRecording: Bool, systemUp: Bool) -> Bool {
+        isRecording && !systemUp
+    }
+}
+
+/// One meeting's chase for the system channel it started without, on the
+/// meeting's own clock (seconds since its timeline began). Pure: the recorder
+/// ticks it and does what it says.
+struct SystemJoinEpisode {
+    private(set) var attempts = 0
+    /// When the attempt in flight was made; nil while none is.
+    private(set) var attemptStartedAt: TimeInterval?
+    private(set) var nextAttemptAt: TimeInterval
+
+    init(now: TimeInterval) {
+        nextAttemptAt = now + MeetingStartPolicy.systemJoinDelay(afterAttempts: 0)
+    }
+
+    func shouldAttempt(at now: TimeInterval) -> Bool {
+        attemptStartedAt == nil && now >= nextAttemptAt
+    }
+
+    mutating func noteAttempt(at now: TimeInterval) {
+        attempts += 1
+        attemptStartedAt = now
+    }
+
+    /// The system says a display may be back (the displays or the Mac woke,
+    /// the screen was unlocked): the next attempt is due now — or, with one in
+    /// flight, the moment it ends without the channel. Once per signal burst:
+    /// the pace after it is the pace before it.
+    mutating func askNow(at now: TimeInterval) {
+        if attemptStartedAt != nil {
+            askedAgain = true
+        } else {
+            nextAttemptAt = min(nextAttemptAt, now)
+        }
+    }
+    private var askedAgain = false
+
+    /// The attempt in flight ended without the channel: the next one is due a
+    /// delay after it, not after it was made, so a slow setup is not followed
+    /// by another at once.
+    mutating func attemptEnded(at now: TimeInterval) {
+        attemptStartedAt = nil
+        nextAttemptAt = askedAgain ? now : now + MeetingStartPolicy.systemJoinDelay(afterAttempts: attempts)
+        askedAgain = false
     }
 }

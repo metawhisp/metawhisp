@@ -218,6 +218,27 @@ final class PracticeRecorderTests: XCTestCase {
 
     /// TASK-26 — a practice is sent as a dictation. The server counts all it transcribes (a client's flag no longer
     /// makes audio free), and audio flagged as a meeting's is refused on the $5 plan, so the practice is a dictation.
+    /// TASK-74 step 2 — the speech search can still be running when the attempt is cancelled: what it finds then asks the
+    /// recognizer nothing, and nothing is kept.
+    func testPracticeRecorderCancelledDuringTheSearchSendsNothing() throws {
+        let search = HeldSearch()
+        let flow = dictation!
+        let practice = PracticeRecorder(microphone: FakeMicrophone(), engine: { flow.activeEngine }, arbiter: capture,
+                                        language: { nil }, speechIn: { samples in await search.hold(samples) })
+        practice.begin()
+        practice.toggle()
+        practice.toggle()
+        let deadline = Date().addingTimeInterval(2)
+        while !search.isHeld, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        XCTAssertTrue(search.isHeld, "the search is under way")
+        practice.cancel()
+        search.release()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertEqual(engine.billed, [], "the speech found after the cancel reached no recognizer")
+        XCTAssertEqual(practice.phase, .ready)
+        try assertNothingLeftThePractice()
+    }
+
     func testThePracticeIsSentAsADictation() {
         let practice = practice()
         practice.toggle()
@@ -366,7 +387,7 @@ final class PracticeRecorderTests: XCTestCase {
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Services/System/PracticeRecorder.swift")
         let source = try String(contentsOf: file, encoding: .utf8)
-        for sink in ["NSPasteboard", "saveSuspectToClipboard", "TextInsertionService", "insertResult", "historyService",
+        for sink in ["NSPasteboard", "saveSuspectToClipboard", "TextInsertionService", "insertWhenSent", "historyService",
                      "HistoryService", "saveSamplesAsWav", "saveRecoveryAudio", "recoveryDirectory", "exportHistoryItem",
                      "ObsidianExporter", "conversationGrouper", "lastResult"] {
             XCTAssertFalse(source.contains(sink), "PracticeRecorder.swift mentions \(sink)")
@@ -427,5 +448,35 @@ final class PracticeEngine: TranscriptionEngine, @unchecked Sendable {
 
     private var result: TranscriptionResult {
         TranscriptionResult(text: text, language: "en", duration: 1, processingTime: 0.1, segments: [])
+    }
+}
+
+/// A speech search that holds until released, then finds the whole recording to be speech.
+final class HeldSearch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var waiting: CheckedContinuation<Void, Never>?
+    private var released = false
+
+    var isHeld: Bool { lock.withLock { waiting != nil } }
+
+    func hold(_ samples: [Float]) async -> [Float]? {
+        await withCheckedContinuation { continuation in
+            let resume = lock.withLock { () -> Bool in
+                if released { return true }
+                waiting = continuation
+                return false
+            }
+            if resume { continuation.resume() }
+        }
+        return samples
+    }
+
+    func release() {
+        let continuation = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+            released = true
+            defer { waiting = nil }
+            return waiting
+        }
+        continuation?.resume()
     }
 }

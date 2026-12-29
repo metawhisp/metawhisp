@@ -106,7 +106,7 @@ public enum TrackerClient {
         }
         UnixSocket.setTimeouts(fd, seconds: timeout)
         guard UnixSocket.writeAll(fd, line) else { throw ConnectError.io("MetaWhisp closed the connection.") }
-        switch UnixSocket.readLine(fd, limit: TrackerWire.maxBytes * 8) {
+        switch UnixSocket.readLine(fd, limit: TrackerWire.maxAnswerBytes) {
         case .line(let data):
             do { return try TrackerWire.decode(TrackerResponse.self, from: data) } catch {
                 throw ConnectError.io("MetaWhisp sent an answer this tool cannot read.")

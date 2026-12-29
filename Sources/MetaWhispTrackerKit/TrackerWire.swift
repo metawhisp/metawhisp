@@ -116,6 +116,8 @@ public struct TrackerResponse: Codable, Equatable, Sendable {
 /// Line framing shared by both ends: one JSON object per line, at most `maxBytes`.
 public enum TrackerWire {
     public static let maxBytes = 1_048_576
+    /// The longest answer line the command-line side reads; a longer one is refused as too long.
+    public static let maxAnswerBytes = maxBytes * 8
     public static let timeoutSeconds: TimeInterval = 30
     public static let socketName = "tracker.sock"
 

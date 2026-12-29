@@ -4,8 +4,63 @@ import SwiftUI
 /// Chat with your own memories + transcripts + tasks.
 /// Mirrors Chat tab (minimal MVP — text only, no voice/files/sharing).
 /// spec://BACKLOG#B2
+///
+/// TASK-63: the list holds the latest `listPage` messages, and a page more each time the user asks for earlier
+/// ones — never every message ever saved. On 1.5.3, with the whole history (495 messages) handed to it, the
+/// list's lazy stack held the main thread for over 13 minutes after a send. How many it holds lives here, for as
+/// long as MetaChat is open.
 struct ChatView: View {
-    @Query(sort: \ChatMessage.createdAt, order: .forward) private var messages: [ChatMessage]
+    @State private var listLimit = ChatView.listPage
+
+    var body: some View {
+        ChatThreadView(listLimit: $listLimit)
+    }
+
+    static let listPage = 100
+
+    /// The latest `limit` messages, newest first, and one more: that one only tells the list earlier ones exist.
+    /// Messages saved in the same instant are ordered by id, so a page boundary among them always cuts one order.
+    static func listDescriptor(limit: Int) -> FetchDescriptor<ChatMessage> {
+        var descriptor = FetchDescriptor<ChatMessage>(sortBy: [SortDescriptor(\.createdAt, order: .reverse),
+                                                               SortDescriptor(\.id, order: .reverse)])
+        descriptor.fetchLimit = limit + 1
+        return descriptor
+    }
+
+    /// How many latest messages the list must hold to include message `id`: whole pages, counting every message
+    /// saved in the same instant or later. Nil when no such message is saved.
+    static func listLimit(including id: UUID, in context: ModelContext) -> Int? {
+        guard let saved = try? context.fetch(FetchDescriptor<ChatMessage>(predicate: #Predicate { $0.id == id })).first
+        else { return nil }
+        let since = saved.createdAt
+        guard let count = try? context.fetchCount(FetchDescriptor<ChatMessage>(predicate: #Predicate { $0.createdAt >= since }))
+        else { return nil }
+        return (count + listPage - 1) / listPage * listPage
+    }
+
+    /// What the list shows of `fetched`, newest first as `listDescriptor` gives it: at most `limit` messages,
+    /// oldest at the top, and whether earlier ones exist.
+    static func listWindow(_ fetched: [ChatMessage], limit: Int) -> (messages: [ChatMessage], hasEarlier: Bool) {
+        (Array(fetched.prefix(limit).reversed()), fetched.count > limit)
+    }
+
+    /// What the empty MetaChat offers to try: an errand too while one can start — Pro, the agent on, a run, the
+    /// owner's switch on (ITER-076 stage 8b, № 160). Plain text, never a button: an errand starts with no bubble.
+    static func tryLines(errandCanStart: Bool) -> [String] {
+        ["• What did I do today?", "• What are my active tasks?", "• What do I know about <project>?"]
+            + (errandCanStart ? [AgentSetup.example] : [])
+    }
+}
+
+/// MetaChat's conversation: the latest messages, the input, and the errands typed here.
+struct ChatThreadView: View {
+    /// The latest messages, newest first, one more than `listLimit` (TASK-63).
+    @Query private var fetched: [ChatMessage]
+    @Binding private var listLimit: Int
+    @Environment(\.modelContext) private var modelContext
+    /// Where the list goes once the earlier messages it grew for arrive: back to the message that was at the top
+    /// after "Show earlier messages", or to a message asked for from outside.
+    @State private var scrollOnArrival: (id: UUID, anchor: UnitPoint)?
     @ObservedObject private var settings = AppSettings.shared
     @ObservedObject private var license = LicenseService.shared
     /// The Screen Agent comment this conversation is about, if any.
@@ -18,6 +73,22 @@ struct ChatView: View {
     @ObservedObject private var localLLM = LocalLLMService.shared
     /// The errand cards (ITER-076 stage 8b, 8.9): a running errand typed here shows its card's lines and buttons.
     @ObservedObject private var errandCards = ErrandCardStack.shared
+    /// The message an errand card asked to show before MetaChat appeared (ITER-076 I-11), handed over once.
+    private let takeShowRequest: @MainActor () -> UUID?
+
+    init(listLimit: Binding<Int>,
+         takeShowRequest: @escaping @MainActor () -> UUID? = { AppDelegate.shared?.consumePendingChatMessage() }) {
+        _listLimit = listLimit
+        _fetched = Query(ChatView.listDescriptor(limit: listLimit.wrappedValue))
+        self.takeShowRequest = takeShowRequest
+    }
+
+    /// What the list shows, oldest at the top, and whether earlier messages exist.
+    private var window: (messages: [ChatMessage], hasEarlier: Bool) {
+        ChatView.listWindow(fetched, limit: listLimit)
+    }
+
+    private var messages: [ChatMessage] { window.messages }
 
     /// ITER-047 Element B / ITER-051 F1.5 — chat unlocks via key, Pro, OR a
     /// ready local model (matches ChatService.hasLLMAccess).
@@ -42,6 +113,10 @@ struct ChatView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onAppear { inputFocused = true }
+        // The history was cleared: the pages asked for above went with it, and the list holds one page again.
+        .onChange(of: fetched.isEmpty) {
+            if fetched.isEmpty { listLimit = ChatView.listPage }
+        }
         // ITER-015 — accept pre-fill from the proactive chip (tap on item).
         // After prefill, auto-submit so user gets the answer immediately
         // (matches the expected "click chip → answer" UX). Without auto-submit
@@ -108,7 +183,7 @@ struct ChatView: View {
                 .frame(maxWidth: 340)
             VStack(alignment: .leading, spacing: 6) {
                 Text("Try:").font(MW.label).tracking(0.6).foregroundStyle(MW.textMuted)
-                ForEach(Self.tryLines(errandCanStart: AgentService.shared.canStartErrands), id: \.self) { line in
+                ForEach(ChatView.tryLines(errandCanStart: AgentService.shared.canStartErrands), id: \.self) { line in
                     Text(line).font(MW.monoSm).foregroundStyle(MW.textSecondary)
                 }
             }
@@ -118,19 +193,29 @@ struct ChatView: View {
         .frame(maxWidth: .infinity)
     }
 
-    /// What the empty MetaChat offers to try: an errand too while one can start — Pro, the agent on, a run, the
-    /// owner's switch on (ITER-076 stage 8b, № 160). Plain text, never a button: an errand starts with no bubble.
-    static func tryLines(errandCanStart: Bool) -> [String] {
-        ["• What did I do today?", "• What are my active tasks?", "• What do I know about <project>?"]
-            + (errandCanStart ? [AgentSetup.example] : [])
-    }
-
     // MARK: - Messages
 
     private var messageList: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
+                // Not lazy (TASK-63): on 1.5.3 the hang sat in the lazy stack's prefetch, which queued its own update
+                // again inside one flush that never ended. The list holds whole pages, never the whole history, so
+                // every row is laid out once, at its real height, and a scroll lands where it aims.
+                VStack(alignment: .leading, spacing: 10) {
+                    if window.hasEarlier {
+                        Button {
+                            scrollOnArrival = messages.first.map { ($0.id, .top) }
+                            listLimit += ChatView.listPage
+                        } label: {
+                            Text("Show earlier messages")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(MW.textMuted)
+                                .padding(.horizontal, 8).padding(.vertical, 4)
+                                .overlay(RoundedRectangle(cornerRadius: MW.rSmall, style: .continuous).stroke(MW.border, lineWidth: 0.5))
+                        }
+                        .buttonStyle(.plain)
+                        .frame(maxWidth: .infinity)
+                    }
                     ForEach(messages) { msg in
                         messageRow(msg)
                             .id(msg.id)
@@ -144,27 +229,33 @@ struct ChatView: View {
             .onAppear {
                 // An errand card asked for its result (ITER-076 I-11): open
                 // on it. Otherwise jump to the latest message without
-                // animation — onChange below only fires on subsequent count
-                // changes, not initial load.
-                if let asked = AppDelegate.shared?.consumePendingChatMessage() {
-                    proxy.scrollTo(asked, anchor: .center)
-                } else if let last = messages.last {
+                // animation — onChange below only fires when the last message
+                // changes, not on initial load.
+                if let asked = takeShowRequest(), show(asked, proxy: proxy) { return }
+                if let last = messages.last {
                     proxy.scrollTo(last.id, anchor: .bottom)
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: .metaChatShowMessage)) { notification in
                 // Already on screen: the request is served here, not again on
                 // the next appearance.
-                _ = AppDelegate.shared?.consumePendingChatMessage()
+                _ = takeShowRequest()
                 if let asked = notification.object as? UUID {
-                    withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(asked, anchor: .center) }
+                    show(asked, proxy: proxy)
                 }
             }
-            .onChange(of: messages.count) {
+            // A message added at the bottom; the count no longer says so once the list holds a full page.
+            // Without animation (TASK-63): the new message is in view in the update that adds it.
+            .onChange(of: messages.last?.id) {
                 if let last = messages.last {
-                    withAnimation(.easeOut(duration: 0.2)) {
-                        proxy.scrollTo(last.id, anchor: .bottom)
-                    }
+                    proxy.scrollTo(last.id, anchor: .bottom)
+                }
+            }
+            // Earlier messages arrived above: go where the list grew for.
+            .onChange(of: messages.first?.id) {
+                if let arrival = scrollOnArrival {
+                    scrollOnArrival = nil
+                    proxy.scrollTo(arrival.id, anchor: arrival.anchor)
                 }
             }
             .onChange(of: isSending) {
@@ -429,8 +520,24 @@ struct ChatView: View {
         }
     }
 
+    /// Centres a message asked for from outside (an errand card's Open in MetaChat). One older than the list
+    /// holds is reached by growing the list by whole pages first; it is centred once it arrives. Without
+    /// animation, as for a new message (TASK-63). False when no such message is saved.
+    @discardableResult
+    private func show(_ id: UUID, proxy: ScrollViewProxy) -> Bool {
+        if messages.contains(where: { $0.id == id }) {
+            proxy.scrollTo(id, anchor: .center)
+            return true
+        }
+        guard let limit = ChatView.listLimit(including: id, in: modelContext), limit > listLimit else { return false }
+        scrollOnArrival = (id, .center)
+        listLimit = limit
+        return true
+    }
+
     private func clearHistory() {
-    NSLog("[ChatService] chat history cleared by user (%d messages)", messages.count)
+    NSLog("[ChatService] chat history cleared by user (%d messages)",
+          (try? modelContext.fetchCount(FetchDescriptor<ChatMessage>())) ?? -1)
         AppDelegate.shared?.chatService.clearHistory()
     }
 

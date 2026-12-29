@@ -1129,6 +1129,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // its own button. A granted microphone is pre-warmed (eliminates the
         // ~150ms cold start); a missing one is said in the popover's red line.
         coordinator.prepareMicrophoneAtLaunch()
+        // TASK-74 step 2 — the speech classifier loads a few seconds after launch, off the main thread, unless the first
+        // recording needs it sooner.
+        SpeechWarmUp.shared.startAfterLaunch()
         NSLog("[MetaWhisp] Accessibility: %@", AXIsProcessTrusted() ? "YES" : "NO — not asked at launch")
 
         // ITER-075 step 0, US-0.3 — a permission granted at any time takes
